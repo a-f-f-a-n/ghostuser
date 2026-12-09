@@ -3,6 +3,7 @@ package triage
 import (
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/models"
@@ -12,6 +13,7 @@ func p95FromDurations(durs []float64) float64 {
 	if len(durs) == 0 {
 		return 0
 	}
+	sort.Float64s(durs)
 	idx := int(math.Ceil(0.95*float64(len(durs)))) - 1
 	if idx < 0 {
 		idx = 0
@@ -19,66 +21,7 @@ func p95FromDurations(durs []float64) float64 {
 	if idx >= len(durs) {
 		idx = len(durs) - 1
 	}
-	val := quickSelectFloat64(durs, idx)
-	return math.Round(val*100) / 100
-}
-
-// quickSelectFloat64 finds the k-th smallest element (0-indexed) in O(N) expected time
-// without performing a full O(N log N) sort.
-func quickSelectFloat64(a []float64, k int) float64 {
-	lo, hi := 0, len(a)-1
-	for lo < hi {
-		if hi-lo <= 16 {
-			for i := lo + 1; i <= hi; i++ {
-				v := a[i]
-				j := i - 1
-				for j >= lo && a[j] > v {
-					a[j+1] = a[j]
-					j--
-				}
-				a[j+1] = v
-			}
-			return a[k]
-		}
-		mid := lo + (hi-lo)/2
-		if a[mid] < a[lo] {
-			a[lo], a[mid] = a[mid], a[lo]
-		}
-		if a[hi] < a[lo] {
-			a[lo], a[hi] = a[hi], a[lo]
-		}
-		if a[hi] < a[mid] {
-			a[mid], a[hi] = a[hi], a[mid]
-		}
-		pivot := a[mid]
-		a[mid], a[hi-1] = a[hi-1], a[mid]
-
-		i, j := lo, hi-1
-		for {
-			i++
-			for a[i] < pivot {
-				i++
-			}
-			j--
-			for a[j] > pivot {
-				j--
-			}
-			if i >= j {
-				break
-			}
-			a[i], a[j] = a[j], a[i]
-		}
-		a[i], a[hi-1] = a[hi-1], a[i]
-		if i == k {
-			return a[i]
-		}
-		if k < i {
-			hi = i - 1
-		} else {
-			lo = i + 1
-		}
-	}
-	return a[k]
+	return math.Round(durs[idx]*100) / 100
 }
 
 func ComputeP95Ms(steps []models.StepResult) float64 {

@@ -191,7 +191,7 @@ func TestEvaluateGateToleratesMicroJitterAndExcludesFuzzLoop(t *testing.T) {
 	}
 }
 
-func TestComputeP95MsQuickselectAccuracy(t *testing.T) {
+func TestComputeP95MsAccuracy(t *testing.T) {
 	// 200 shuffled durations 1..200 ms -> ceil(0.95*200)-1 = 189 -> 190ms
 	steps := make([]models.StepResult, 200)
 	for i := 0; i < 200; i++ {

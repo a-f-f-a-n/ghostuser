@@ -1,7 +1,6 @@
 package db
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"sort"
@@ -66,22 +65,6 @@ func (m *MemoryStore) GetRun(_ context.Context, id string) (models.RunRecord, er
 	return r, nil
 }
 
-// runMinHeap is a min-heap ordered by oldest CreatedAt at index 0, used to retain
-// the top-K newest runs in O(N log K) time and O(K) space.
-type runMinHeap []models.RunRecord
-
-func (h runMinHeap) Len() int           { return len(h) }
-func (h runMinHeap) Less(i, j int) bool { return h[i].CreatedAt.Before(h[j].CreatedAt) }
-func (h runMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *runMinHeap) Push(x any)        { *h = append(*h, x.(models.RunRecord)) }
-func (h *runMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
 func (m *MemoryStore) ListRuns(_ context.Context, limit int) ([]models.RunRecord, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -100,22 +83,6 @@ func (m *MemoryStore) ListRuns(_ context.Context, limit int) ([]models.RunRecord
 		}
 		return []models.RunRecord{best}, nil
 	}
-	if limit > 0 && limit < n {
-		h := make(runMinHeap, 0, limit)
-		for _, r := range m.runs {
-			if len(h) < limit {
-				heap.Push(&h, r)
-			} else if r.CreatedAt.After(h[0].CreatedAt) {
-				h[0] = r
-				heap.Fix(&h, 0)
-			}
-		}
-		out := make([]models.RunRecord, len(h))
-		for i := len(h) - 1; i >= 0; i-- {
-			out[i] = heap.Pop(&h).(models.RunRecord)
-		}
-		return out, nil
-	}
 	out := make([]models.RunRecord, 0, n)
 	for _, r := range m.runs {
 		out = append(out, r)
@@ -123,6 +90,9 @@ func (m *MemoryStore) ListRuns(_ context.Context, limit int) ([]models.RunRecord
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }
 
@@ -179,42 +149,12 @@ func (m *MemoryStore) UpsertDefect(_ context.Context, defect models.DefectFindin
 	return defect, nil
 }
 
-type defectMinHeap []models.DefectFinding
-
-func (h defectMinHeap) Len() int           { return len(h) }
-func (h defectMinHeap) Less(i, j int) bool { return h[i].LastSeenAt.Before(h[j].LastSeenAt) }
-func (h defectMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *defectMinHeap) Push(x any)        { *h = append(*h, x.(models.DefectFinding)) }
-func (h *defectMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	item := old[n-1]
-	*h = old[:n-1]
-	return item
-}
-
 func (m *MemoryStore) ListDefects(_ context.Context, limit int) ([]models.DefectFinding, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n := len(m.defects)
 	if n == 0 {
 		return make([]models.DefectFinding, 0), nil
-	}
-	if limit > 0 && limit < n {
-		h := make(defectMinHeap, 0, limit)
-		for _, d := range m.defects {
-			if len(h) < limit {
-				heap.Push(&h, d)
-			} else if d.LastSeenAt.After(h[0].LastSeenAt) {
-				h[0] = d
-				heap.Fix(&h, 0)
-			}
-		}
-		out := make([]models.DefectFinding, len(h))
-		for i := len(h) - 1; i >= 0; i-- {
-			out[i] = heap.Pop(&h).(models.DefectFinding)
-		}
-		return out, nil
 	}
 	out := make([]models.DefectFinding, 0, n)
 	for _, d := range m.defects {
@@ -223,6 +163,9 @@ func (m *MemoryStore) ListDefects(_ context.Context, limit int) ([]models.Defect
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].LastSeenAt.After(out[j].LastSeenAt)
 	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }
 

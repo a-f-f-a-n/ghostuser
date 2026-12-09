@@ -40,7 +40,6 @@ export interface Transfer {
 }
 
 const users = new Map<string, UserAccount>();
-const usersByEmail = new Map<string, UserAccount>();
 const orders = new Map<string, Order>();
 const transfers = new Map<string, Transfer>();
 const idempotencyCache = new Map<string, Transfer>();
@@ -50,21 +49,15 @@ const MAX_IDEMPOTENCY_ENTRIES = 5000;
 let orderSeq = 100;
 let transferSeq = 100;
 
-function registerUser(user: UserAccount): void {
-  users.set(user.id, user);
-  usersByEmail.set(user.email.toLowerCase(), user);
-}
-
 export function seedStore(): void {
   users.clear();
-  usersByEmail.clear();
   orders.clear();
   transfers.clear();
   idempotencyCache.clear();
   orderSeq = 100;
   transferSeq = 100;
 
-  registerUser({
+  users.set('user-alice', {
     id: 'user-alice',
     email: 'alice@acme.test',
     password: 'Password123!',
@@ -73,7 +66,7 @@ export function seedStore(): void {
     balanceCents: 250000,
   });
 
-  registerUser({
+  users.set('user-bob', {
     id: 'user-bob',
     email: 'bob@globex.test',
     password: 'Password123!',
@@ -129,7 +122,13 @@ export function seedStore(): void {
 seedStore();
 
 export function findUserByEmail(email: string): UserAccount | undefined {
-  return usersByEmail.get(email.toLowerCase());
+  const lower = email.toLowerCase();
+  for (const user of users.values()) {
+    if (user.email.toLowerCase() === lower) {
+      return user;
+    }
+  }
+  return undefined;
 }
 
 export function findUserById(id: string): UserAccount | undefined {
