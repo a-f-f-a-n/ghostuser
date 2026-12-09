@@ -239,4 +239,27 @@ describe('NorthStar Demo Target', () => {
     expect(metricsRes.text).toContain('route="unmatched"');
     expect(metricsRes.text).not.toContain('does-not-exist-random-probe-12345');
   });
+
+  it('enforces ring-buffer 12 req/10s rate limit per X-RateLimit-Client', async () => {
+    const { token } = await loginAlice();
+    for (let i = 0; i < 12; i++) {
+      const res = await request(app)
+        .get('/api/orders')
+        .set('Authorization', `Bearer ${token}`)
+        .set('X-RateLimit-Client', 'ring-test-a');
+      expect(res.status).toBe(200);
+    }
+    const limited = await request(app)
+      .get('/api/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .set('X-RateLimit-Client', 'ring-test-a');
+    expect(limited.status).toBe(429);
+    expect(limited.headers['retry-after']).toBe('10');
+
+    const isolated = await request(app)
+      .get('/api/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .set('X-RateLimit-Client', 'ring-test-b');
+    expect(isolated.status).toBe(200);
+  });
 });

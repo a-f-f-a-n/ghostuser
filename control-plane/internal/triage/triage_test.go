@@ -190,3 +190,16 @@ func TestEvaluateGateToleratesMicroJitterAndExcludesFuzzLoop(t *testing.T) {
 		t.Fatalf("expected real slow endpoint regression to fail gate")
 	}
 }
+
+func TestComputeP95MsQuickselectAccuracy(t *testing.T) {
+	// 200 shuffled durations 1..200 ms -> ceil(0.95*200)-1 = 189 -> 190ms
+	steps := make([]models.StepResult, 200)
+	for i := 0; i < 200; i++ {
+		val := ((i*73 + 17) % 200) + 1 // permutation of 1..200 (gcd(73,200)=1)
+		steps[i] = models.StepResult{StepName: "step", DurationMs: int64(val)}
+	}
+	got := ComputeP95Ms(steps)
+	if got != 190 {
+		t.Fatalf("expected p95=190, got %.2f", got)
+	}
+}

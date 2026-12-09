@@ -40,22 +40,31 @@ export interface Transfer {
 }
 
 const users = new Map<string, UserAccount>();
+const usersByEmail = new Map<string, UserAccount>();
 const orders = new Map<string, Order>();
 const transfers = new Map<string, Transfer>();
 const idempotencyCache = new Map<string, Transfer>();
 
+const MAX_IDEMPOTENCY_ENTRIES = 5000;
+
 let orderSeq = 100;
 let transferSeq = 100;
 
+function registerUser(user: UserAccount): void {
+  users.set(user.id, user);
+  usersByEmail.set(user.email.toLowerCase(), user);
+}
+
 export function seedStore(): void {
   users.clear();
+  usersByEmail.clear();
   orders.clear();
   transfers.clear();
   idempotencyCache.clear();
   orderSeq = 100;
   transferSeq = 100;
 
-  users.set('user-alice', {
+  registerUser({
     id: 'user-alice',
     email: 'alice@acme.test',
     password: 'Password123!',
@@ -64,7 +73,7 @@ export function seedStore(): void {
     balanceCents: 250000,
   });
 
-  users.set('user-bob', {
+  registerUser({
     id: 'user-bob',
     email: 'bob@globex.test',
     password: 'Password123!',
@@ -120,12 +129,7 @@ export function seedStore(): void {
 seedStore();
 
 export function findUserByEmail(email: string): UserAccount | undefined {
-  for (const user of users.values()) {
-    if (user.email.toLowerCase() === email.toLowerCase()) {
-      return user;
-    }
-  }
-  return undefined;
+  return usersByEmail.get(email.toLowerCase());
 }
 
 export function findUserById(id: string): UserAccount | undefined {
@@ -146,7 +150,7 @@ export function listOrdersForTenant(
     if (qLower && !o.title.toLowerCase().includes(qLower) && !o.notes.toLowerCase().includes(qLower)) continue;
     all.push(o);
   }
-  all.sort((a, b) => a.id.localeCompare(b.id));
+  all.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const items = all.slice(offset, offset + limit);
   return { items, total: all.length, limit, offset };
 }
@@ -279,9 +283,14 @@ export function deleteOrder(id: string, tenantId: string): 'ok' | 'not_found' | 
 }
 
 export function listTransfersForTenant(tenantId: string): Transfer[] {
-  return Array.from(transfers.values())
-    .filter((t) => t.tenant_id === tenantId)
-    .sort((a, b) => b.id.localeCompare(a.id));
+  const out: Transfer[] = [];
+  for (const t of transfers.values()) {
+    if (t.tenant_id === tenantId) {
+      out.push(t);
+    }
+  }
+  out.sort((a, b) => (b.id < a.id ? -1 : b.id > a.id ? 1 : 0));
+  return out;
 }
 
 export async function createTransfer(
@@ -308,6 +317,8 @@ export async function createTransfer(
     const cacheKey = `${user.tenantId}:${idemKey}`;
     const cached = idempotencyCache.get(cacheKey);
     if (cached) {
+      idempotencyCache.delete(cacheKey);
+      idempotencyCache.set(cacheKey, cached);
       return { status: 'ok', transfer: cached, replayed: true };
     }
   }
@@ -344,7 +355,14 @@ export async function createTransfer(
 
   transfers.set(transfer.id, transfer);
   if (idemKey && !flags.idempotency_broken) {
-    idempotencyCache.set(`${user.tenantId}:${idemKey}`, transfer);
+    const cacheKey = `${user.tenantId}:${idemKey}`;
+    if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+      const oldestKey = idempotencyCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        idempotencyCache.delete(oldestKey);
+      }
+    }
+    idempotencyCache.set(cacheKey, transfer);
   }
   return { status: 'ok', transfer, replayed: false };
 }

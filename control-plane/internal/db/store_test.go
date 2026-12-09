@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/ghostuser/control-plane/internal/models"
 )
@@ -61,5 +62,43 @@ func TestMemoryStoreDefectUpsertAndBaselines(t *testing.T) {
 	bases, err := st.ListBaselines(ctx, "main")
 	if err != nil || len(bases) != 1 || bases[0].P95LatencyMs != 95.5 {
 		t.Fatalf("ListBaselines unexpected: %+v err=%v", bases, err)
+	}
+}
+
+func TestMemoryStoreTopKHeapAndRemediations(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	defer st.Close()
+
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, offset := range []int{5, 1, 9, 3, 10, 2, 8, 4, 7, 6} {
+		id := "run-" + string(rune('0'+offset))
+		if offset == 10 {
+			id = "run-10"
+		}
+		ts := baseTime.Add(time.Duration(offset) * time.Minute)
+		_ = st.SaveRun(ctx, models.RunRecord{
+			ID:        id,
+			CreatedAt: ts,
+		})
+		_ = st.SaveRemediation(ctx, models.RemediationEvent{
+			ID:        id,
+			CreatedAt: ts,
+		})
+	}
+
+	top1, err := st.ListRuns(ctx, 1)
+	if err != nil || len(top1) != 1 || top1[0].ID != "run-10" {
+		t.Fatalf("expected top1=run-10, got %+v err=%v", top1, err)
+	}
+
+	top3, err := st.ListRuns(ctx, 3)
+	if err != nil || len(top3) != 3 || top3[0].ID != "run-10" || top3[1].ID != "run-9" || top3[2].ID != "run-8" {
+		t.Fatalf("expected top3=[run-10, run-9, run-8], got %+v err=%v", top3, err)
+	}
+
+	rems, err := st.ListRemediations(ctx, 3)
+	if err != nil || len(rems) != 3 || rems[0].ID != "run-6" || rems[1].ID != "run-7" || rems[2].ID != "run-4" {
+		t.Fatalf("expected newest-first insert order [run-6, run-7, run-4], got %+v err=%v", rems, err)
 	}
 }

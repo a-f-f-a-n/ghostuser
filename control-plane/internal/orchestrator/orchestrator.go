@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -232,6 +232,32 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	return run, nil
 }
 
+type runDirEntry struct {
+	name    string
+	modTime time.Time
+}
+
+func runDirNewer(a, b runDirEntry) bool {
+	if a.modTime.Equal(b.modTime) {
+		return a.name > b.name
+	}
+	return a.modTime.After(b.modTime)
+}
+
+type runDirMinHeap []runDirEntry
+
+func (h runDirMinHeap) Len() int           { return len(h) }
+func (h runDirMinHeap) Less(i, j int) bool { return runDirNewer(h[j], h[i]) }
+func (h runDirMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *runDirMinHeap) Push(x any)        { *h = append(*h, x.(runDirEntry)) }
+func (h *runDirMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
 	if o.cfg.ArtifactsDir == "" || o.cfg.ArtifactsRetentionRuns <= 0 {
 		return
@@ -249,11 +275,7 @@ func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
 		}
 	}
 
-	type runDir struct {
-		name    string
-		modTime time.Time
-	}
-	dirs := make([]runDir, 0, len(entries))
+	keep := make(runDirMinHeap, 0, o.cfg.ArtifactsRetentionRuns)
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
 			continue
@@ -262,22 +284,21 @@ func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		dirs = append(dirs, runDir{name: entry.Name(), modTime: info.ModTime()})
-	}
-	if len(dirs) <= o.cfg.ArtifactsRetentionRuns {
-		return
-	}
-	sort.Slice(dirs, func(i, j int) bool {
-		if dirs[i].modTime.Equal(dirs[j].modTime) {
-			return dirs[i].name > dirs[j].name
-		}
-		return dirs[i].modTime.After(dirs[j].modTime)
-	})
-	for i := o.cfg.ArtifactsRetentionRuns; i < len(dirs); i++ {
-		if pinned[dirs[i].name] {
+		cand := runDirEntry{name: entry.Name(), modTime: info.ModTime()}
+		if len(keep) < o.cfg.ArtifactsRetentionRuns {
+			heap.Push(&keep, cand)
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(o.cfg.ArtifactsDir, dirs[i].name))
+		if runDirNewer(cand, keep[0]) {
+			evicted := keep[0]
+			keep[0] = cand
+			heap.Fix(&keep, 0)
+			if !pinned[evicted.name] {
+				_ = os.RemoveAll(filepath.Join(o.cfg.ArtifactsDir, evicted.name))
+			}
+		} else if !pinned[cand.name] {
+			_ = os.RemoveAll(filepath.Join(o.cfg.ArtifactsDir, cand.name))
+		}
 	}
 }
 

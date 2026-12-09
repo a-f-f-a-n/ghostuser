@@ -16,8 +16,14 @@ export interface AuthedRequest extends Request {
   authViaCookie?: boolean;
 }
 
+interface RateLimitBucket {
+  ring: number[];
+  head: number;
+  count: number;
+}
+
 const sessions = new Map<string, SessionRecord>();
-const rateLimitBuckets = new Map<string, number[]>();
+const rateLimitBuckets = new Map<string, RateLimitBucket>();
 
 const MAX_TRACKED_ENTRIES = 2000;
 
@@ -155,7 +161,7 @@ export function requireWebCsrf(req: AuthedRequest, res: Response, next: NextFunc
 
 export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: NextFunction): void {
   const clientHeader = req.headers['x-ratelimit-client'];
-  // Only enforce strict burst rate-limit for explicit rate-limit probes or > 60 req/10s general clients
+  // Only enforce strict burst rate-limit for explicit rate-limit probes or > 1000 req/10s general clients
   // so normal test suites and personas aren't unexpectedly starved, while X-RateLimit-Client probes hit 429 deterministically after 12 reqs.
   const isProbeClient = typeof clientHeader === 'string' && clientHeader.trim().length > 0;
   const bucketKey = isProbeClient
@@ -165,23 +171,35 @@ export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: Nex
   const windowMs = 10_000;
 
   const now = Date.now();
-  if (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
-    for (const [k, tsList] of rateLimitBuckets) {
-      const fresh = tsList.filter((ts) => now - ts < windowMs);
-      if (fresh.length === 0) {
-        rateLimitBuckets.delete(k);
-      } else {
-        rateLimitBuckets.set(k, fresh);
+  let bucket = rateLimitBuckets.get(bucketKey);
+  if (bucket) {
+    // O(1) LRU touch: move to most-recently-used position in Map
+    rateLimitBuckets.delete(bucketKey);
+    rateLimitBuckets.set(bucketKey, bucket);
+    if (bucket.ring.length !== maxRequests) {
+      bucket = { ring: new Array<number>(maxRequests), head: 0, count: 0 };
+      rateLimitBuckets.set(bucketKey, bucket);
+    }
+  } else {
+    if (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
+      // O(1) LRU eviction of least-recently-used bucket
+      const oldestKey = rateLimitBuckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        rateLimitBuckets.delete(oldestKey);
       }
     }
-    while (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
-      const oldestKey = rateLimitBuckets.keys().next().value;
-      if (oldestKey === undefined) break;
-      rateLimitBuckets.delete(oldestKey);
-    }
+    bucket = { ring: new Array<number>(maxRequests), head: 0, count: 0 };
+    rateLimitBuckets.set(bucketKey, bucket);
   }
-  const timestamps = (rateLimitBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
-  if (timestamps.length >= maxRequests) {
+
+  // Evict expired timestamps from ring head in amortized O(1)
+  const cutoff = now - windowMs;
+  while (bucket.count > 0 && bucket.ring[bucket.head] <= cutoff) {
+    bucket.head = (bucket.head + 1) % maxRequests;
+    bucket.count -= 1;
+  }
+
+  if (bucket.count >= maxRequests) {
     res.setHeader('Retry-After', '10');
     res.status(429).json({
       error: 'rate_limit_exceeded',
@@ -190,7 +208,9 @@ export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: Nex
     });
     return;
   }
-  timestamps.push(now);
-  rateLimitBuckets.set(bucketKey, timestamps);
+
+  const tail = (bucket.head + bucket.count) % maxRequests;
+  bucket.ring[tail] = now;
+  bucket.count += 1;
   next();
 }
