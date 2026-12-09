@@ -1,7 +1,7 @@
 import type { Browser } from 'playwright';
 import { captureAnnotatedScreenshot } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
-import type { PersonaRunResult, WebVitals } from '../types';
+import type { PersonaRunResult, ReplayManifest, WebVitals } from '../types';
 import { collectWebVitals, inspectLayoutAndImages } from '../vitals';
 import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
 
@@ -11,6 +11,9 @@ export async function runVisualStabilityPersona(opts: {
   targetUrl: string;
   artifactsDir: string;
   parentTraceparent?: string;
+  seed?: number;
+  recordReplay?: boolean;
+  replayManifest?: ReplayManifest;
 }): Promise<PersonaRunResult> {
   const bundle = await createPersonaContext({
     browser: opts.browser,
@@ -20,6 +23,9 @@ export async function runVisualStabilityPersona(opts: {
     artifactsDir: opts.artifactsDir,
     parentTraceparent: opts.parentTraceparent,
     viewport: { width: 1440, height: 900 },
+    seed: opts.seed,
+    recordReplay: opts.recordReplay,
+    replayManifest: opts.replayManifest,
   });
 
   const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;

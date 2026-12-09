@@ -49,6 +49,7 @@ export function buildApiRouter(): Router {
     res.json({
       status: 'ok',
       service: 'northstar-demo-target',
+      version: process.env.APP_VERSION || '1.0.0',
       chaos_active: activeChaosNames(),
     });
   });

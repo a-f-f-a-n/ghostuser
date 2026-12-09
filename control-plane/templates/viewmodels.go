@@ -33,6 +33,7 @@ type PersonaArtifactView struct {
 	TraceZipURL    string
 	HarURL         string
 	ConsoleLogURL  string
+	ReplayURL      string
 	HarEntries     []HAREntryView
 	ConsoleEntries []ConsoleEntryView
 }

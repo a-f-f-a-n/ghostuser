@@ -2,7 +2,7 @@ import type { Browser } from 'playwright';
 import { captureAnnotatedScreenshot } from '../artifacts';
 import { attachPacketLossRoute, enableCdpNetworkAndCpuChaos } from '../cdp-chaos';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
-import type { PersonaRunResult } from '../types';
+import type { PersonaRunResult, ReplayManifest } from '../types';
 import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
 
 export async function runSubwayTunnelPersona(opts: {
@@ -12,6 +12,9 @@ export async function runSubwayTunnelPersona(opts: {
   artifactsDir: string;
   parentTraceparent?: string;
   mode?: 'full' | 'canary';
+  seed?: number;
+  recordReplay?: boolean;
+  replayManifest?: ReplayManifest;
 }): Promise<PersonaRunResult> {
   const bundle = await createPersonaContext({
     browser: opts.browser,
@@ -23,18 +26,29 @@ export async function runSubwayTunnelPersona(opts: {
     viewport: { width: 390, height: 844 },
     isMobile: true,
     hasTouch: true,
+    mode: opts.mode,
+    seed: opts.seed,
+    recordReplay: opts.recordReplay,
+    replayManifest: opts.replayManifest,
   });
 
-  const { page, context, targetUrl, traceCtx, steps, defects, artifacts } = bundle;
+  const { page, context, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;
   let detachRoute: (() => void) | undefined;
 
   try {
-    await enableCdpNetworkAndCpuChaos(context, page, { latencyMs: 120, cpuRate: 2 });
+    const latencyMs = opts.replayManifest?.network_fault_schedule.cdp_latency_ms ?? 120;
+    const cpuRate = opts.replayManifest?.network_fault_schedule.cdp_cpu_rate ?? 2;
+    const lossProbability = opts.replayManifest?.network_fault_schedule.loss_probability ?? 0.15;
+    const maxJitterMs =
+      opts.replayManifest?.network_fault_schedule.max_jitter_ms ?? (opts.mode === 'canary' ? 400 : 2000);
+    bundle.cdpConfig = { latencyMs, cpuRate, lossProbability, maxJitterMs };
+
+    await enableCdpNetworkAndCpuChaos(context, page, { latencyMs, cpuRate });
     const auth = await loginAsAlice(bundle);
 
     const t0 = Date.now();
-    await page.goto(`${targetUrl}/transfers`, { waitUntil: 'domcontentloaded' });
-    const beforeRes = await page.request.get(`${targetUrl}/api/transfers`, {
+    await page.goto(`${targetUrl}${profile.routes.transfers}`, { waitUntil: 'domcontentloaded' });
+    const beforeRes = await page.request.get(`${targetUrl}${profile.routes.apiTransfers}`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
     });
     const beforeData = (await beforeRes.json()) as { balance_cents: number };
@@ -45,17 +59,24 @@ export async function runSubwayTunnelPersona(opts: {
       step_name: 'navigate_mobile_transfers',
       status: 'passed',
       duration_ms: Date.now() - t0,
-      endpoint: '/transfers',
+      endpoint: profile.routes.transfers,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
     });
 
-    // Attach 15% packet loss + up to 2000ms latency jitter
+    // Attach 15% packet loss + latency jitter (recorded & replayable)
     let droppedCount = 0;
     detachRoute = await attachPacketLossRoute(
       page,
       targetUrl,
-      { lossProbability: 0.15, maxJitterMs: opts.mode === 'canary' ? 400 : 2000, seed: 20261208 },
+      {
+        lossProbability,
+        maxJitterMs,
+        seed: bundle.seed,
+        recordedSchedule: bundle.faultSchedule,
+        replaySchedule: opts.replayManifest?.network_fault_schedule.events,
+        startTimeMs: bundle.startMs,
+      },
       () => {
         droppedCount += 1;
       },

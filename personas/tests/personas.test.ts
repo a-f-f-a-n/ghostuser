@@ -60,6 +60,7 @@ describe('GhostUser Personas Engine Unit Tests', () => {
       expect(paths.traceZipRel).toBe('run_2026_1/subway-tunnel_trace.zip');
       expect(paths.harRel).toBe('run_2026_1/subway-tunnel.har');
       expect(paths.screenshotRel).toBe('run_2026_1/subway-tunnel_failure.png');
+      expect(paths.replayRel).toBe('run_2026_1/subway-tunnel_replay.json');
       const stat = await fs.stat(paths.runDir);
       expect(stat.isDirectory()).toBe(true);
     } finally {

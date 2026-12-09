@@ -250,11 +250,19 @@ templ RunDetailPage(
                   if art.TraceZipURL != "" {
                     <a href={ templ.SafeURL(art.TraceZipURL) } download class="rounded border border-slate-200 px-2.5 py-1 font-mono text-blue-700 hover:bg-blue-50">Download Playwright trace.zip</a>
                   }
+                  if art.ReplayURL != "" {
+                    <a href={ templ.SafeURL(art.ReplayURL) } download class="rounded border border-amber-200 bg-amber-50 px-2.5 py-1 font-mono text-amber-800 hover:bg-amber-100">Download replay.json</a>
+                  }
                   if art.ConsoleLogURL != "" {
                     <a href={ templ.SafeURL(art.ConsoleLogURL) } target="_blank" class="font-mono text-slate-600 hover:underline">Raw console.json</a>
                   }
                 </div>
               </div>
+              if art.ReplayURL != "" {
+                <div class="mt-2 rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100">
+                  ghostuser replay --run-id { run.ID } --persona { art.Persona }
+                </div>
+              }
               if len(art.ConsoleEntries) > 0 {
                 <ul class="mt-2 space-y-1 font-mono text-[11px] text-red-700">
                   for _, ce := range art.ConsoleEntries {

@@ -54,6 +54,9 @@ func buildArtifactViews(artifactsDir string, run models.RunRecord) []templates.P
 			view.ConsoleLogURL = "/artifacts/" + strings.TrimLeft(pr.ConsoleLogPath, "/")
 			view.ConsoleEntries = parseConsoleEntries(artifactsDir, pr.ConsoleLogPath)
 		}
+		if pr.ReplayPath != "" {
+			view.ReplayURL = "/artifacts/" + strings.TrimLeft(pr.ReplayPath, "/")
+		}
 		out = append(out, view)
 	}
 	return out

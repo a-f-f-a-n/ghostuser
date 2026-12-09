@@ -15,6 +15,81 @@ export const ALL_PERSONAS: PersonaName[] = [
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
 
+export interface FaultScheduleEntry {
+  seq: number;
+  url: string;
+  method: string;
+  resource_type: string;
+  drop: boolean;
+  delay_ms: number;
+  offset_ms: number;
+}
+
+export interface RequestTimingEntry {
+  seq: number;
+  method: string;
+  url: string;
+  resource_type: string;
+  start_offset_ms: number;
+  duration_ms: number;
+  status: number;
+}
+
+export interface BrowserActionEntry {
+  seq: number;
+  step_name: string;
+  status: 'passed' | 'failed';
+  endpoint?: string;
+  selector?: string;
+  duration_ms: number;
+  detail?: string;
+}
+
+export interface ReplayManifest {
+  schema_version: string;
+  run_id: string;
+  persona: PersonaName;
+  target_url: string;
+  random_seed: number;
+  trace_id: string;
+  traceparent: string;
+  application_version: {
+    service: string;
+    version: string;
+    personas_engine: string;
+  };
+  initial_test_state: {
+    initial_balance_cents?: number;
+    chaos_flags?: Record<string, boolean>;
+  };
+  network_fault_schedule: {
+    cdp_latency_ms?: number;
+    cdp_cpu_rate?: number;
+    loss_probability?: number;
+    max_jitter_ms?: number;
+    events: FaultScheduleEntry[];
+  };
+  browser_actions: BrowserActionEntry[];
+  request_timing: RequestTimingEntry[];
+  environment: {
+    node_version: string;
+    platform: string;
+    arch: string;
+    viewport: { width: number; height: number };
+    is_mobile: boolean;
+    has_touch: boolean;
+    timezone_id: string;
+    mode: 'full' | 'canary';
+  };
+  artifacts: {
+    trace_zip_path?: string;
+    har_path?: string;
+    screenshot_path?: string;
+    console_log_path?: string;
+  };
+  created_at: string;
+}
+
 export interface RunRequest {
   run_id: string;
   target_url: string;
@@ -22,6 +97,9 @@ export interface RunRequest {
   traceparent?: string;
   mode?: 'full' | 'canary';
   artifacts_dir?: string;
+  seed?: number;
+  record_replay?: boolean;
+  replay_manifest?: ReplayManifest;
 }
 
 export interface StepResult {
@@ -85,6 +163,7 @@ export interface PersonaRunResult {
   har_path?: string;
   screenshot_path?: string;
   console_log_path?: string;
+  replay_path?: string;
 }
 
 export interface RunResponse {

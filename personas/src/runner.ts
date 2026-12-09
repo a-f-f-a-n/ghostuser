@@ -94,53 +94,39 @@ export async function executePersonasRun(
   try {
     for (const persona of requested) {
       const pStart = Date.now();
+      const replayForPersona =
+        req.replay_manifest && req.replay_manifest.persona === persona
+          ? req.replay_manifest
+          : undefined;
+      const commonOpts = {
+        browser,
+        runId: req.run_id,
+        targetUrl: req.target_url,
+        artifactsDir,
+        parentTraceparent: rootTrace.traceparent,
+        seed: req.seed ?? replayForPersona?.random_seed,
+        recordReplay: req.record_replay,
+        replayManifest: replayForPersona,
+      };
       let res: PersonaRunResult;
       switch (persona) {
         case 'subway-tunnel':
           res = await runSubwayTunnelPersona({
-            browser,
-            runId: req.run_id,
-            targetUrl: req.target_url,
-            artifactsDir,
-            parentTraceparent: rootTrace.traceparent,
-            mode: req.mode,
+            ...commonOpts,
+            mode: req.mode ?? replayForPersona?.environment.mode,
           });
           break;
         case 'keyboard-a11y':
-          res = await runKeyboardA11yPersona({
-            browser,
-            runId: req.run_id,
-            targetUrl: req.target_url,
-            artifactsDir,
-            parentTraceparent: rootTrace.traceparent,
-          });
+          res = await runKeyboardA11yPersona(commonOpts);
           break;
         case 'boundary-safety':
-          res = await runBoundarySafetyPersona({
-            browser,
-            runId: req.run_id,
-            targetUrl: req.target_url,
-            artifactsDir,
-            parentTraceparent: rootTrace.traceparent,
-          });
+          res = await runBoundarySafetyPersona(commonOpts);
           break;
         case 'race-auth':
-          res = await runRaceAuthPersona({
-            browser,
-            runId: req.run_id,
-            targetUrl: req.target_url,
-            artifactsDir,
-            parentTraceparent: rootTrace.traceparent,
-          });
+          res = await runRaceAuthPersona(commonOpts);
           break;
         case 'visual-stability':
-          res = await runVisualStabilityPersona({
-            browser,
-            runId: req.run_id,
-            targetUrl: req.target_url,
-            artifactsDir,
-            parentTraceparent: rootTrace.traceparent,
-          });
+          res = await runVisualStabilityPersona(commonOpts);
           break;
       }
       results.push(res);

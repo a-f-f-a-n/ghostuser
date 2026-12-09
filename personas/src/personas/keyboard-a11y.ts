@@ -2,7 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import type { Browser } from 'playwright';
 import { captureAnnotatedScreenshot } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
-import type { PersonaRunResult } from '../types';
+import type { PersonaRunResult, ReplayManifest } from '../types';
 import { createPersonaContext, finalizePersonaContext } from './shared';
 
 export async function runKeyboardA11yPersona(opts: {
@@ -11,6 +11,9 @@ export async function runKeyboardA11yPersona(opts: {
   targetUrl: string;
   artifactsDir: string;
   parentTraceparent?: string;
+  seed?: number;
+  recordReplay?: boolean;
+  replayManifest?: ReplayManifest;
 }): Promise<PersonaRunResult> {
   const bundle = await createPersonaContext({
     browser: opts.browser,
@@ -20,6 +23,9 @@ export async function runKeyboardA11yPersona(opts: {
     artifactsDir: opts.artifactsDir,
     parentTraceparent: opts.parentTraceparent,
     viewport: { width: 1280, height: 800 },
+    seed: opts.seed,
+    recordReplay: opts.recordReplay,
+    replayManifest: opts.replayManifest,
   });
 
   const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;

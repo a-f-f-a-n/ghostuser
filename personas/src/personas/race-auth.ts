@@ -1,7 +1,7 @@
 import type { Browser } from 'playwright';
 import { captureAnnotatedScreenshot } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
-import type { PersonaRunResult } from '../types';
+import type { PersonaRunResult, ReplayManifest } from '../types';
 import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
 
 export async function runRaceAuthPersona(opts: {
@@ -10,6 +10,9 @@ export async function runRaceAuthPersona(opts: {
   targetUrl: string;
   artifactsDir: string;
   parentTraceparent?: string;
+  seed?: number;
+  recordReplay?: boolean;
+  replayManifest?: ReplayManifest;
 }): Promise<PersonaRunResult> {
   const bundle = await createPersonaContext({
     browser: opts.browser,
@@ -18,6 +21,9 @@ export async function runRaceAuthPersona(opts: {
     targetUrl: opts.targetUrl,
     artifactsDir: opts.artifactsDir,
     parentTraceparent: opts.parentTraceparent,
+    seed: opts.seed,
+    recordReplay: opts.recordReplay,
+    replayManifest: opts.replayManifest,
   });
 
   const { page, targetUrl, traceCtx, steps, defects, artifacts } = bundle;

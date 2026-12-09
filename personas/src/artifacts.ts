@@ -18,6 +18,8 @@ export interface PersonaArtifactPaths {
   screenshotRel: string;
   consoleAbs: string;
   consoleRel: string;
+  replayAbs: string;
+  replayRel: string;
 }
 
 export async function preparePersonaArtifacts(
@@ -34,6 +36,7 @@ export async function preparePersonaArtifacts(
   const harFile = `${safePersona}.har`;
   const screenshotFile = `${safePersona}_failure.png`;
   const consoleFile = `${safePersona}_console.json`;
+  const replayFile = `${safePersona}_replay.json`;
 
   return {
     runDir,
@@ -45,6 +48,8 @@ export async function preparePersonaArtifacts(
     screenshotRel: `${safeRunId}/${screenshotFile}`,
     consoleAbs: path.join(runDir, consoleFile),
     consoleRel: `${safeRunId}/${consoleFile}`,
+    replayAbs: path.join(runDir, replayFile),
+    replayRel: `${safeRunId}/${replayFile}`,
   };
 }
 
@@ -95,4 +100,8 @@ export async function writeConsoleLog(
   records: ConsoleRecord[],
 ): Promise<void> {
   await fs.writeFile(consoleAbs, JSON.stringify(records, null, 2), 'utf8');
+}
+
+export async function writeReplayManifest(replayAbs: string, manifest: unknown): Promise<void> {
+  await fs.writeFile(replayAbs, JSON.stringify(manifest, null, 2), 'utf8');
 }

@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { closeSharedBrowser, executePersonasRun } from './runner';
-import { ALL_PERSONAS, type PersonaName, type RunRequest } from './types';
+import { ALL_PERSONAS, type PersonaName, type ReplayManifest, type RunRequest } from './types';
 
 function parseArg(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -20,6 +20,8 @@ async function runCli(args: string[]): Promise<void> {
   const rawPersonas = parseArg(args, '--personas') || 'all';
   const traceparent = parseArg(args, '--traceparent');
   const mode = (parseArg(args, '--mode') === 'canary' ? 'canary' : 'full') as 'full' | 'canary';
+  const seedArg = parseArg(args, '--seed');
+  const seed = seedArg ? Number(seedArg) : undefined;
 
   const personas: PersonaName[] =
     rawPersonas === 'all'
@@ -36,6 +38,8 @@ async function runCli(args: string[]): Promise<void> {
     traceparent,
     mode,
     artifacts_dir: artifactsDir,
+    seed,
+    record_replay: args.includes('--record-replay'),
   });
 
   await fs.mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
@@ -45,12 +49,42 @@ async function runCli(args: string[]): Promise<void> {
       run_id: result.run_id,
       status: result.status,
       duration_ms: result.duration_ms,
-      personas: result.results.map((r) => ({ persona: r.persona, status: r.status, defects: r.defects.length })),
+      personas: result.results.map((r) => ({
+        persona: r.persona,
+        status: r.status,
+        defects: r.defects.length,
+        replay_path: r.replay_path,
+      })),
     }),
   );
   if (result.status !== 'passed' && args.includes('--fail-on-error')) {
     process.exitCode = 1;
   }
+}
+
+async function replayCli(args: string[]): Promise<void> {
+  const manifestPath = parseArg(args, '--manifest');
+  if (!manifestPath) {
+    throw new Error('--manifest <path-to-replay.json> is required');
+  }
+  const raw = await fs.readFile(manifestPath, 'utf8');
+  const manifest = JSON.parse(raw) as ReplayManifest;
+  const targetUrl = parseArg(args, '--target') || manifest.target_url;
+  const artifactsDir = parseArg(args, '--artifacts-dir') || process.env.ARTIFACTS_DIR || './artifacts';
+  const replayRunId = parseArg(args, '--run-id') || `replay-${manifest.run_id}-${Date.now()}`;
+
+  const result = await executePersonasRun({
+    run_id: replayRunId,
+    target_url: targetUrl,
+    personas: [manifest.persona],
+    mode: manifest.environment.mode,
+    artifacts_dir: artifactsDir,
+    seed: manifest.random_seed,
+    record_replay: true,
+    replay_manifest: manifest,
+  });
+
+  console.log(JSON.stringify(result, null, 2));
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -115,6 +149,9 @@ function startHttpServer(port: number): void {
               (typeof req.headers.traceparent === 'string' ? req.headers.traceparent : undefined),
             mode: payload.mode || 'full',
             artifacts_dir: payload.artifacts_dir || process.env.ARTIFACTS_DIR || '/data/artifacts',
+            seed: payload.seed,
+            record_replay: payload.record_replay,
+            replay_manifest: payload.replay_manifest,
           };
           const result = await enqueueRun(() => executePersonasRun(runReq, { reuseBrowser: true }));
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -161,6 +198,8 @@ async function main(): Promise<void> {
   const cmd = args[0] || 'serve';
   if (cmd === 'run') {
     await runCli(args.slice(1));
+  } else if (cmd === 'replay') {
+    await replayCli(args.slice(1));
   } else {
     const port = Number(parseArg(args, '--port') || process.env.PORT || 8091);
     startHttpServer(port);

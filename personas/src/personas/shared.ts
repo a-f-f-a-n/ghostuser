@@ -1,11 +1,25 @@
 import type { Browser, BrowserContext, Page } from 'playwright';
-import { type ConsoleRecord, preparePersonaArtifacts, writeConsoleLog } from '../artifacts';
+import {
+  type ConsoleRecord,
+  preparePersonaArtifacts,
+  writeConsoleLog,
+  writeReplayManifest,
+} from '../artifacts';
 import { loadTargetProfile, type TargetProfile } from '../profile';
 import { parseOrCreateTraceContext, type TraceContext } from '../tracing';
-import type { DefectFinding, PersonaName, StepResult, WebVitals } from '../types';
+import type {
+  DefectFinding,
+  FaultScheduleEntry,
+  PersonaName,
+  ReplayManifest,
+  RequestTimingEntry,
+  StepResult,
+  WebVitals,
+} from '../types';
 import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../vitals';
 
 export interface PersonaContextBundle {
+  runId: string;
   persona: PersonaName;
   targetUrl: string;
   profile: TargetProfile;
@@ -16,6 +30,33 @@ export interface PersonaContextBundle {
   defects: DefectFinding[];
   consoleRecords: ConsoleRecord[];
   failedAssetUrls: string[];
+  faultSchedule: FaultScheduleEntry[];
+  requestTimings: RequestTimingEntry[];
+  seed: number;
+  recordReplay: boolean;
+  replayManifest?: ReplayManifest;
+  cdpConfig: {
+    latencyMs?: number;
+    cpuRate?: number;
+    lossProbability?: number;
+    maxJitterMs?: number;
+  };
+  initialState: {
+    initialBalanceCents?: number;
+    chaosFlags?: Record<string, boolean>;
+  };
+  appVersion: {
+    service: string;
+    version: string;
+    personas_engine: string;
+  };
+  envMeta: {
+    viewport: { width: number; height: number };
+    is_mobile: boolean;
+    has_touch: boolean;
+    timezone_id: string;
+    mode: 'full' | 'canary';
+  };
   artifacts: Awaited<ReturnType<typeof preparePersonaArtifacts>>;
   startMs: number;
 }
@@ -31,16 +72,28 @@ export async function createPersonaContext(opts: {
   isMobile?: boolean;
   hasTouch?: boolean;
   timezoneId?: string;
+  mode?: 'full' | 'canary';
+  seed?: number;
+  recordReplay?: boolean;
+  replayManifest?: ReplayManifest;
 }): Promise<PersonaContextBundle> {
   const traceCtx = parseOrCreateTraceContext(opts.parentTraceparent);
   const artifacts = await preparePersonaArtifacts(opts.artifactsDir, opts.runId, opts.persona);
   const profile = loadTargetProfile();
+  const cleanTarget = opts.targetUrl.replace(/\/$/, '');
+  const viewport = opts.viewport ?? opts.replayManifest?.environment.viewport ?? { width: 1280, height: 800 };
+  const isMobile = opts.isMobile ?? opts.replayManifest?.environment.is_mobile ?? false;
+  const hasTouch = opts.hasTouch ?? opts.replayManifest?.environment.has_touch ?? false;
+  const timezoneId = opts.timezoneId ?? opts.replayManifest?.environment.timezone_id ?? 'America/Toronto';
+  const mode = opts.mode ?? opts.replayManifest?.environment.mode ?? 'full';
+  const seed = opts.seed ?? opts.replayManifest?.random_seed ?? 20261208;
+  const startMs = Date.now();
 
   const context = await opts.browser.newContext({
-    viewport: opts.viewport ?? { width: 1280, height: 800 },
-    isMobile: opts.isMobile ?? false,
-    hasTouch: opts.hasTouch ?? false,
-    timezoneId: opts.timezoneId ?? 'America/Toronto',
+    viewport,
+    isMobile,
+    hasTouch,
+    timezoneId,
     recordHar: { path: artifacts.harAbs, mode: 'minimal' },
     extraHTTPHeaders: {
       traceparent: traceCtx.traceparent,
@@ -53,6 +106,9 @@ export async function createPersonaContext(opts: {
   const page = await context.newPage();
   const consoleRecords: ConsoleRecord[] = [];
   const failedAssetUrls: string[] = [];
+  const faultSchedule: FaultScheduleEntry[] = [];
+  const requestTimings: RequestTimingEntry[] = [];
+  let reqSeq = 0;
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
@@ -72,6 +128,32 @@ export async function createPersonaContext(opts: {
     });
   });
 
+  page.on('requestfinished', async (req) => {
+    const t = req.timing();
+    const res = await req.response().catch(() => null);
+    requestTimings.push({
+      seq: reqSeq++,
+      method: req.method(),
+      url: req.url(),
+      resource_type: req.resourceType(),
+      start_offset_ms: Math.max(0, Date.now() - startMs),
+      duration_ms: t.responseEnd > 0 ? Math.round(t.responseEnd) : 0,
+      status: res ? res.status() : 0,
+    });
+  });
+
+  page.on('requestfailed', (req) => {
+    requestTimings.push({
+      seq: reqSeq++,
+      method: req.method(),
+      url: req.url(),
+      resource_type: req.resourceType(),
+      start_offset_ms: Math.max(0, Date.now() - startMs),
+      duration_ms: 0,
+      status: 0,
+    });
+  });
+
   page.on('response', (res) => {
     const req = res.request();
     const rType = req.resourceType();
@@ -83,9 +165,32 @@ export async function createPersonaContext(opts: {
     }
   });
 
+  // Best-effort capture of target application version & initial chaos flags
+  const appVersion = { service: 'unknown', version: 'unknown', personas_engine: '1.0.0' };
+  const initialState: { initialBalanceCents?: number; chaosFlags?: Record<string, boolean> } = {};
+  try {
+    const healthRes = await page.request.get(`${cleanTarget}/api/health`, { timeout: 2500 });
+    if (healthRes.ok()) {
+      const hJson = (await healthRes.json()) as { service?: string; version?: string };
+      appVersion.service = hJson.service || appVersion.service;
+      appVersion.version = hJson.version || appVersion.version;
+    }
+  } catch {
+    // Non-fatal if target has no /api/health
+  }
+  try {
+    const chaosRes = await page.request.get(`${cleanTarget}/api/chaos/flags`, { timeout: 2500 });
+    if (chaosRes.ok()) {
+      initialState.chaosFlags = (await chaosRes.json()) as Record<string, boolean>;
+    }
+  } catch {
+    // Non-fatal if target has no /api/chaos/flags
+  }
+
   return {
+    runId: opts.runId,
     persona: opts.persona,
-    targetUrl: opts.targetUrl.replace(/\/$/, ''),
+    targetUrl: cleanTarget,
     profile,
     traceCtx,
     context,
@@ -94,8 +199,23 @@ export async function createPersonaContext(opts: {
     defects: [],
     consoleRecords,
     failedAssetUrls,
+    faultSchedule,
+    requestTimings,
+    seed,
+    recordReplay: Boolean(opts.recordReplay),
+    replayManifest: opts.replayManifest,
+    cdpConfig: {},
+    initialState,
+    appVersion,
+    envMeta: {
+      viewport,
+      is_mobile: isMobile,
+      has_touch: hasTouch,
+      timezone_id: timezoneId,
+      mode,
+    },
     artifacts,
-    startMs: Date.now(),
+    startMs,
   };
 }
 
@@ -123,6 +243,7 @@ export async function loginAsAlice(bundle: PersonaContextBundle): Promise<{
     csrf_token: string;
     user: { balance_cents: number };
   };
+  bundle.initialState.initialBalanceCents = authJson.user.balance_cents;
   return {
     token: authJson.token,
     csrfToken: authJson.csrf_token,
@@ -164,6 +285,56 @@ export async function finalizePersonaContext(
     defect.console_log_path = bundle.artifacts.consoleRel;
   }
 
+  let replayPath: string | undefined;
+  if (bundle.defects.length > 0 || bundle.recordReplay) {
+    const manifest: ReplayManifest = {
+      schema_version: '1.0',
+      run_id: bundle.runId,
+      persona: bundle.persona,
+      target_url: bundle.targetUrl,
+      random_seed: bundle.seed,
+      trace_id: bundle.traceCtx.traceId,
+      traceparent: bundle.traceCtx.traceparent,
+      application_version: bundle.appVersion,
+      initial_test_state: {
+        initial_balance_cents: bundle.initialState.initialBalanceCents,
+        chaos_flags: bundle.initialState.chaosFlags,
+      },
+      network_fault_schedule: {
+        cdp_latency_ms: bundle.cdpConfig.latencyMs,
+        cdp_cpu_rate: bundle.cdpConfig.cpuRate,
+        loss_probability: bundle.cdpConfig.lossProbability,
+        max_jitter_ms: bundle.cdpConfig.maxJitterMs,
+        events: bundle.faultSchedule,
+      },
+      browser_actions: bundle.steps.map((s, idx) => ({
+        seq: idx,
+        step_name: s.step_name,
+        status: s.status,
+        endpoint: s.endpoint,
+        selector: s.selector,
+        duration_ms: s.duration_ms,
+        detail: s.detail,
+      })),
+      request_timing: bundle.requestTimings,
+      environment: {
+        node_version: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        ...bundle.envMeta,
+      },
+      artifacts: {
+        trace_zip_path: bundle.artifacts.traceZipRel,
+        har_path: bundle.artifacts.harRel,
+        screenshot_path: hasScreenshot ? bundle.artifacts.screenshotRel : undefined,
+        console_log_path: bundle.artifacts.consoleRel,
+      },
+      created_at: new Date().toISOString(),
+    };
+    await writeReplayManifest(bundle.artifacts.replayAbs, manifest);
+    replayPath = bundle.artifacts.replayRel;
+  }
+
   return {
     persona: bundle.persona,
     status: bundle.defects.length > 0 ? ('failed' as const) : ('passed' as const),
@@ -179,5 +350,6 @@ export async function finalizePersonaContext(
     har_path: bundle.artifacts.harRel,
     screenshot_path: hasScreenshot ? bundle.artifacts.screenshotRel : undefined,
     console_log_path: bundle.artifacts.consoleRel,
+    replay_path: replayPath,
   };
 }

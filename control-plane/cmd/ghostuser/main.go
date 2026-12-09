@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -43,8 +45,13 @@ func main() {
 			log.Printf("ghostuser gate failed: %v", err)
 			os.Exit(1)
 		}
+	case "replay":
+		if err := runReplay(args); err != nil {
+			log.Printf("ghostuser replay failed: %v", err)
+			os.Exit(1)
+		}
 	default:
-		log.Fatalf("unknown subcommand %q (expected serve | canary | gate)", sub)
+		log.Fatalf("unknown subcommand %q (expected serve | canary | gate | replay)", sub)
 	}
 }
 
@@ -318,5 +325,135 @@ func runGate(args []string) error {
 	if !run.GatePassed {
 		return fmt.Errorf("PR gate blocked: %s", strings.Join(run.GateReport.Reasons, "; "))
 	}
+	return nil
+}
+
+func sanitizeArtifactSegment(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func runReplay(args []string) error {
+	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
+	runID := fs.String("run-id", "", "Run ID whose failure should be replayed (e.g., run-123)")
+	persona := fs.String("persona", "", "Persona name to replay (e.g., subway-tunnel)")
+	artifactsDir := fs.String("artifacts-dir", os.Getenv("ARTIFACTS_DIR"), "Artifacts root directory")
+	targetOverride := fs.String("target", "", "Optional target URL override")
+	personasURL := fs.String("personas-url", os.Getenv("PERSONAS_URL"), "Personas runner base URL")
+	restoreChaos := fs.Bool("restore-chaos", true, "Reset target test data and restore captured chaos flags before replay")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*runID) == "" || strings.TrimSpace(*persona) == "" {
+		return fmt.Errorf("both --run-id and --persona are required")
+	}
+	if strings.TrimSpace(*artifactsDir) == "" {
+		*artifactsDir = "/data/artifacts"
+	}
+	if strings.TrimSpace(*personasURL) == "" {
+		*personasURL = "http://127.0.0.1:8091"
+	}
+
+	manifestPath := filepath.Join(
+		*artifactsDir,
+		sanitizeArtifactSegment(*runID),
+		sanitizeArtifactSegment(*persona)+"_replay.json",
+	)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read replay manifest %s: %w", manifestPath, err)
+	}
+
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return fmt.Errorf("parse replay manifest: %w", err)
+	}
+
+	targetURL := strings.TrimSpace(*targetOverride)
+	if targetURL == "" {
+		if tu, ok := manifest["target_url"].(string); ok && tu != "" {
+			targetURL = tu
+		} else {
+			targetURL = "http://demo-target:3000"
+		}
+	}
+	targetURL = strings.TrimRight(targetURL, "/")
+
+	client := &http.Client{Timeout: 120 * time.Second}
+	if *restoreChaos {
+		resetReq, _ := http.NewRequest(http.MethodPost, targetURL+"/api/reset-data", nil)
+		if resp, err := client.Do(resetReq); err == nil {
+			_ = resp.Body.Close()
+		}
+		if initState, ok := manifest["initial_test_state"].(map[string]any); ok {
+			if chaosFlags, ok := initState["chaos_flags"].(map[string]any); ok && len(chaosFlags) > 0 {
+				if cBytes, err := json.Marshal(chaosFlags); err == nil {
+					putReq, _ := http.NewRequest(http.MethodPut, targetURL+"/api/chaos/flags", bytes.NewReader(cBytes))
+					putReq.Header.Set("Content-Type", "application/json")
+					if resp, err := client.Do(putReq); err == nil {
+						_ = resp.Body.Close()
+					}
+				}
+			}
+		}
+	}
+
+	replayRunID := fmt.Sprintf("replay-%s-%d", sanitizeArtifactSegment(*runID), time.Now().UTC().Unix())
+	reqBody := map[string]any{
+		"run_id":          replayRunID,
+		"target_url":      targetURL,
+		"personas":        []string{*persona},
+		"artifacts_dir":   *artifactsDir,
+		"seed":            manifest["random_seed"],
+		"record_replay":   true,
+		"replay_manifest": manifest,
+	}
+	payloadBytes, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(*personasURL, "/") + "/run"
+	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payloadBytes))
+	if err != nil {
+		return fmt.Errorf("call personas runner %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("personas runner returned HTTP %d: %s", resp.StatusCode, string(respBytes))
+	}
+
+	var parsed models.PersonasRunnerResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return fmt.Errorf("parse replay response: %w", err)
+	}
+
+	summary := map[string]any{
+		"original_run_id":   *runID,
+		"replay_run_id":     replayRunID,
+		"persona":           *persona,
+		"manifest_path":     manifestPath,
+		"original_trace_id": manifest["trace_id"],
+		"random_seed":       manifest["random_seed"],
+		"replay_status":     parsed.Status,
+		"replay_trace_id":   parsed.TraceID,
+		"results":           parsed.Results,
+	}
+	out, _ := json.MarshalIndent(summary, "", "  ")
+	fmt.Println(string(out))
 	return nil
 }

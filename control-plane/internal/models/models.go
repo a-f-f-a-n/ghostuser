@@ -69,6 +69,7 @@ type PersonaRunResult struct {
 	HarPath        string          `json:"har_path,omitempty"`
 	ScreenshotPath string          `json:"screenshot_path,omitempty"`
 	ConsoleLogPath string          `json:"console_log_path,omitempty"`
+	ReplayPath     string          `json:"replay_path,omitempty"`
 }
 
 type PersonasRunnerResponse struct {
