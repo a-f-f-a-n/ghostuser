@@ -1,0 +1,300 @@
+package db
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ghostuser/control-plane/internal/models"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+//go:embed migrations/001_init.sql
+var initMigrationSQL string
+
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
+	var pool *pgxpool.Pool
+	var err error
+	for attempt := 0; attempt < 15; attempt++ {
+		pool, err = pgxpool.New(ctx, dsn)
+		if err == nil {
+			if pingErr := pool.Ping(ctx); pingErr == nil {
+				break
+			} else {
+				err = pingErr
+				pool.Close()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres: %w", err)
+	}
+
+	if _, err := pool.Exec(ctx, initMigrationSQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("run migration 001_init.sql: %w", err)
+	}
+	return &PostgresStore{pool: pool}, nil
+}
+
+func (p *PostgresStore) Close() {
+	if p.pool != nil {
+		p.pool.Close()
+	}
+}
+
+func (p *PostgresStore) SaveRun(ctx context.Context, run models.RunRecord) error {
+	payload, err := json.Marshal(run)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO runs (
+			id, branch, mode, target_url, status, gate_passed, trace_id, traceparent,
+			duration_ms, p95_latency_ms, lcp_ms, cls, inp_ms, console_errors, schema_drift,
+			payload, created_at, completed_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+		ON CONFLICT (id) DO UPDATE SET
+			status = EXCLUDED.status,
+			gate_passed = EXCLUDED.gate_passed,
+			duration_ms = EXCLUDED.duration_ms,
+			p95_latency_ms = EXCLUDED.p95_latency_ms,
+			lcp_ms = EXCLUDED.lcp_ms,
+			cls = EXCLUDED.cls,
+			inp_ms = EXCLUDED.inp_ms,
+			console_errors = EXCLUDED.console_errors,
+			schema_drift = EXCLUDED.schema_drift,
+			payload = EXCLUDED.payload,
+			completed_at = EXCLUDED.completed_at
+	`,
+		run.ID, run.Branch, string(run.Mode), run.TargetURL, run.Status, run.GatePassed,
+		run.TraceID, run.Traceparent, run.DurationMs, run.P95LatencyMs, run.LCPMs, run.CLS,
+		run.INPMs, run.ConsoleErrors, run.SchemaDrift, payload, run.CreatedAt, run.CompletedAt,
+	)
+	return err
+}
+
+func (p *PostgresStore) GetRun(ctx context.Context, id string) (models.RunRecord, error) {
+	var raw []byte
+	err := p.pool.QueryRow(ctx, `SELECT payload FROM runs WHERE id = $1`, id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.RunRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return models.RunRecord{}, err
+	}
+	var rec models.RunRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return models.RunRecord{}, err
+	}
+	return rec, nil
+}
+
+func (p *PostgresStore) ListRuns(ctx context.Context, limit int) ([]models.RunRecord, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := p.pool.Query(ctx, `SELECT payload FROM runs ORDER BY created_at DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.RunRecord
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var rec models.RunRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding) (models.DefectFinding, error) {
+	now := time.Now().UTC()
+	var out models.DefectFinding
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO defects (
+			fingerprint, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+			screenshot_path, trace_zip_path, har_path, console_log_path,
+			occurrences, first_seen_at, last_seen_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,1,$19,$19)
+		ON CONFLICT (fingerprint) DO UPDATE SET
+			last_run_id = EXCLUDED.last_run_id,
+			trace_id = EXCLUDED.trace_id,
+			traceparent = EXCLUDED.traceparent,
+			screenshot_path = CASE WHEN EXCLUDED.screenshot_path <> '' THEN EXCLUDED.screenshot_path ELSE defects.screenshot_path END,
+			trace_zip_path = CASE WHEN EXCLUDED.trace_zip_path <> '' THEN EXCLUDED.trace_zip_path ELSE defects.trace_zip_path END,
+			har_path = CASE WHEN EXCLUDED.har_path <> '' THEN EXCLUDED.har_path ELSE defects.har_path END,
+			console_log_path = CASE WHEN EXCLUDED.console_log_path <> '' THEN EXCLUDED.console_log_path ELSE defects.console_log_path END,
+			occurrences = defects.occurrences + 1,
+			last_seen_at = EXCLUDED.last_seen_at
+		RETURNING fingerprint, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+			screenshot_path, trace_zip_path, har_path, console_log_path,
+			occurrences, first_seen_at, last_seen_at
+	`,
+		d.Fingerprint, d.RunID, d.Persona, d.Category, d.Severity, d.Title, d.Description,
+		d.Endpoint, d.Selector, d.StackTrace, d.TraceID, d.Traceparent, d.ReproCurl, d.ReproPlaywright,
+		d.ScreenshotPath, d.TraceZipPath, d.HarPath, d.ConsoleLogPath, now,
+	).Scan(
+		&out.Fingerprint, &out.RunID, &out.Persona, &out.Category, &out.Severity, &out.Title, &out.Description,
+		&out.Endpoint, &out.Selector, &out.StackTrace, &out.TraceID, &out.Traceparent, &out.ReproCurl, &out.ReproPlaywright,
+		&out.ScreenshotPath, &out.TraceZipPath, &out.HarPath, &out.ConsoleLogPath,
+		&out.Occurrences, &out.FirstSeenAt, &out.LastSeenAt,
+	)
+	return out, err
+}
+
+func (p *PostgresStore) ListDefects(ctx context.Context, limit int) ([]models.DefectFinding, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT fingerprint, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+			screenshot_path, trace_zip_path, har_path, console_log_path,
+			occurrences, first_seen_at, last_seen_at
+		FROM defects
+		ORDER BY last_seen_at DESC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.DefectFinding
+	for rows.Next() {
+		var d models.DefectFinding
+		if err := rows.Scan(
+			&d.Fingerprint, &d.RunID, &d.Persona, &d.Category, &d.Severity, &d.Title, &d.Description,
+			&d.Endpoint, &d.Selector, &d.StackTrace, &d.TraceID, &d.Traceparent, &d.ReproCurl, &d.ReproPlaywright,
+			&d.ScreenshotPath, &d.TraceZipPath, &d.HarPath, &d.ConsoleLogPath,
+			&d.Occurrences, &d.FirstSeenAt, &d.LastSeenAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) SaveBaseline(ctx context.Context, b models.BaselineMetric) error {
+	fps, err := json.Marshal(b.KnownFingerprints)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO baselines (
+			baseline_key, branch, source_run_id, p95_latency_ms, lcp_ms, cls, inp_ms,
+			console_errors, a11y_critical_high, schema_drift_count, known_fingerprints, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+		ON CONFLICT (baseline_key) DO UPDATE SET
+			branch = EXCLUDED.branch,
+			source_run_id = EXCLUDED.source_run_id,
+			p95_latency_ms = EXCLUDED.p95_latency_ms,
+			lcp_ms = EXCLUDED.lcp_ms,
+			cls = EXCLUDED.cls,
+			inp_ms = EXCLUDED.inp_ms,
+			console_errors = EXCLUDED.console_errors,
+			a11y_critical_high = EXCLUDED.a11y_critical_high,
+			schema_drift_count = EXCLUDED.schema_drift_count,
+			known_fingerprints = EXCLUDED.known_fingerprints,
+			updated_at = NOW()
+	`,
+		b.Branch+":"+b.Key, b.Branch, b.SourceRunID, b.P95LatencyMs, b.LCPMs, b.CLS, b.INPMs,
+		b.ConsoleErrors, b.A11yCriticalHigh, b.SchemaDriftCount, fps,
+	)
+	return err
+}
+
+func (p *PostgresStore) ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error) {
+	query := `SELECT baseline_key, branch, source_run_id, p95_latency_ms, lcp_ms, cls, inp_ms,
+		console_errors, a11y_critical_high, schema_drift_count, known_fingerprints, updated_at
+		FROM baselines`
+	var rows pgx.Rows
+	var err error
+	if branch != "" {
+		rows, err = p.pool.Query(ctx, query+` WHERE branch = $1 ORDER BY baseline_key`, branch)
+	} else {
+		rows, err = p.pool.Query(ctx, query+` ORDER BY baseline_key`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.BaselineMetric
+	for rows.Next() {
+		var b models.BaselineMetric
+		var rawKey string
+		var fpsRaw []byte
+		if err := rows.Scan(
+			&rawKey, &b.Branch, &b.SourceRunID, &b.P95LatencyMs, &b.LCPMs, &b.CLS, &b.INPMs,
+			&b.ConsoleErrors, &b.A11yCriticalHigh, &b.SchemaDriftCount, &fpsRaw, &b.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		prefix := b.Branch + ":"
+		if len(rawKey) > len(prefix) && rawKey[:len(prefix)] == prefix {
+			b.Key = rawKey[len(prefix):]
+		} else {
+			b.Key = rawKey
+		}
+		_ = json.Unmarshal(fpsRaw, &b.KnownFingerprints)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresStore) SaveRemediation(ctx context.Context, e models.RemediationEvent) error {
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO remediations (id, trigger_name, action, outcome, detail, trace_id, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (id) DO UPDATE SET outcome = EXCLUDED.outcome, detail = EXCLUDED.detail
+	`, e.ID, e.Trigger, e.Action, e.Outcome, e.Detail, e.TraceID, e.CreatedAt)
+	return err
+}
+
+func (p *PostgresStore) ListRemediations(ctx context.Context, limit int) ([]models.RemediationEvent, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, trigger_name, action, outcome, detail, trace_id, created_at
+		FROM remediations ORDER BY created_at DESC LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.RemediationEvent
+	for rows.Next() {
+		var e models.RemediationEvent
+		if err := rows.Scan(&e.ID, &e.Trigger, &e.Action, &e.Outcome, &e.Detail, &e.TraceID, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

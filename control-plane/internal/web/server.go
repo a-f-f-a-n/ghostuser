@@ -1,0 +1,495 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ghostuser/control-plane/internal/canary"
+	"github.com/ghostuser/control-plane/internal/config"
+	"github.com/ghostuser/control-plane/internal/db"
+	"github.com/ghostuser/control-plane/internal/models"
+	"github.com/ghostuser/control-plane/internal/orchestrator"
+	"github.com/ghostuser/control-plane/internal/sse"
+	"github.com/ghostuser/control-plane/internal/telemetry"
+	"github.com/ghostuser/control-plane/internal/triage"
+	"github.com/ghostuser/control-plane/templates"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+type Server struct {
+	cfg     config.Config
+	store   db.Store
+	orch    *orchestrator.Orchestrator
+	canary  *canary.Scheduler
+	metrics *telemetry.Metrics
+	broker  *sse.Broker
+
+	webhookMu       sync.Mutex
+	webhookMessages []map[string]any
+}
+
+func NewServer(
+	cfg config.Config,
+	store db.Store,
+	orch *orchestrator.Orchestrator,
+	sched *canary.Scheduler,
+	metrics *telemetry.Metrics,
+	broker *sse.Broker,
+) *Server {
+	return &Server{
+		cfg:     cfg,
+		store:   store,
+		orch:    orch,
+		canary:  sched,
+		metrics: metrics,
+		broker:  broker,
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	staticSub, _ := fs.Sub(StaticFS, "static")
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
+	mux.HandleFunc("GET /artifacts/{runID}/{file}", s.handleServeArtifact)
+
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(s.metrics.Registry, promhttp.HandlerOpts{}))
+	mux.Handle("GET /events", s.broker)
+
+	// HTML UI & HTMX Partials
+	mux.HandleFunc("GET /{$}", s.handleDashboard)
+	mux.HandleFunc("GET /runs/{id}", s.handleRunDetail)
+	mux.HandleFunc("GET /partials/overview", s.handleOverviewPartial)
+	mux.HandleFunc("GET /partials/chaos", s.handleChaosPartial)
+	mux.HandleFunc("POST /partials/chaos/toggle", s.handleChaosTogglePartial)
+	mux.HandleFunc("POST /partials/chaos/reset", s.handleChaosResetPartial)
+	mux.HandleFunc("GET /partials/runs", s.handleRunsPartial)
+	mux.HandleFunc("POST /partials/runs/trigger", s.handleTriggerRunPartial)
+	mux.HandleFunc("POST /partials/canary/probe", s.handleCanaryProbePartial)
+	mux.HandleFunc("GET /partials/defects", s.handleDefectsPartial)
+	mux.HandleFunc("GET /partials/baselines", s.handleBaselinesPartial)
+	mux.HandleFunc("POST /partials/baselines/promote", s.handlePromoteBaselinePartial)
+	mux.HandleFunc("GET /partials/remediations", s.handleRemediationsPartial)
+
+	// REST JSON / Markdown APIs
+	mux.HandleFunc("GET /api/v1/runs", s.handleListRunsAPI)
+	mux.HandleFunc("POST /api/v1/runs/trigger", s.handleTriggerRunAPI)
+	mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRunAPI)
+	mux.HandleFunc("GET /api/v1/runs/{id}/report.md", s.handleGetRunMarkdownAPI)
+	mux.HandleFunc("GET /api/v1/baselines", s.handleListBaselinesAPI)
+	mux.HandleFunc("POST /api/v1/baselines/promote", s.handlePromoteBaselineAPI)
+	mux.HandleFunc("GET /api/v1/defects", s.handleListDefectsAPI)
+	mux.HandleFunc("GET /api/v1/canary/status", s.handleCanaryStatusAPI)
+	mux.HandleFunc("POST /api/v1/canary/probe", s.handleCanaryProbeAPI)
+	mux.HandleFunc("GET /api/v1/chaos/flags", s.handleGetChaosAPI)
+	mux.HandleFunc("PUT /api/v1/chaos/flags", s.handlePutChaosAPI)
+	mux.HandleFunc("POST /api/v1/chaos/reset", s.handleResetChaosAPI)
+	mux.HandleFunc("GET /api/v1/remediations", s.handleListRemediationsAPI)
+	mux.HandleFunc("POST /api/v1/remediations", s.handleCreateRemediationAPI)
+	mux.HandleFunc("POST /api/v1/webhook/test-receiver", s.handleWebhookReceiver)
+	mux.HandleFunc("GET /api/v1/webhook/test-receiver", s.handleListWebhooks)
+
+	return mux
+}
+
+func (s *Server) buildOverview(ctx context.Context) templates.OverviewData {
+	runs, _ := s.store.ListRuns(ctx, 50)
+	defects, _ := s.store.ListDefects(ctx, 200)
+	var latest *models.RunRecord
+	if len(runs) > 0 {
+		latest = &runs[0]
+	}
+	return templates.OverviewData{
+		Canary:        s.canary.Status(),
+		TotalRuns:     len(runs),
+		UniqueDefects: len(defects),
+		LatestRun:     latest,
+		JaegerURL:     s.cfg.JaegerUIURL,
+	}
+}
+
+func (s *Server) safeChaosFlags(ctx context.Context) models.ChaosFlags {
+	flags, err := s.orch.GetChaosFlags(ctx)
+	if err != nil {
+		return models.ChaosFlags{}
+	}
+	return flags
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"service": "ghostuser-control-plane",
+	})
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	overview := s.buildOverview(ctx)
+	flags := s.safeChaosFlags(ctx)
+	runs, _ := s.store.ListRuns(ctx, 20)
+	defects, _ := s.store.ListDefects(ctx, 50)
+	baselines, _ := s.store.ListBaselines(ctx, "main")
+	rems, _ := s.store.ListRemediations(ctx, 15)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.DashboardPage(overview, flags, runs, defects, baselines, rems).Render(ctx, w)
+}
+
+func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(ctx, id)
+	if errors.Is(err, db.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	artViews := buildArtifactViews(s.cfg.ArtifactsDir, run)
+	md := triage.RenderMarkdownReport(run, s.cfg.JaegerUIURL)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.RunDetailPage(run, artViews, md, s.cfg.JaegerUIURL).Render(ctx, w)
+}
+
+func (s *Server) handleOverviewPartial(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.OverviewPartial(s.buildOverview(r.Context())).Render(r.Context(), w)
+}
+
+func (s *Server) handleChaosPartial(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "").Render(r.Context(), w)
+}
+
+func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request) {
+	flag := r.URL.Query().Get("flag")
+	val := r.URL.Query().Get("value") == "true"
+	flags, err := s.orch.SetChaosFlags(r.Context(), map[string]bool{flag: val})
+	notice := fmt.Sprintf("Set %s=%v on demo-target", flag, val)
+	if err != nil {
+		notice = "Failed to update demo-target chaos flag: " + err.Error()
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.ChaosSwitchboardPartial(flags, notice).Render(r.Context(), w)
+}
+
+func (s *Server) handleChaosResetPartial(w http.ResponseWriter, r *http.Request) {
+	flags, err := s.orch.ResetChaosFlags(r.Context())
+	notice := "Reset all chaos flags to clean baseline and seeded demo-target store"
+	if err != nil {
+		notice = "Reset error: " + err.Error()
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.ChaosSwitchboardPartial(flags, notice).Render(r.Context(), w)
+}
+
+func (s *Server) handleRunsPartial(w http.ResponseWriter, r *http.Request) {
+	runs, _ := s.store.ListRuns(r.Context(), 20)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+}
+
+func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request) {
+	_, _ = s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	runs, _ := s.store.ListRuns(r.Context(), 20)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+}
+
+func (s *Server) handleCanaryProbePartial(w http.ResponseWriter, r *http.Request) {
+	_, _ = s.canary.RunOnce(r.Context())
+	runs, _ := s.store.ListRuns(r.Context(), 20)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+}
+
+func (s *Server) handleDefectsPartial(w http.ResponseWriter, r *http.Request) {
+	defects, _ := s.store.ListDefects(r.Context(), 50)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.DefectsTablePartial(defects, s.cfg.JaegerUIURL).Render(r.Context(), w)
+}
+
+func (s *Server) handleBaselinesPartial(w http.ResponseWriter, r *http.Request) {
+	baselines, _ := s.store.ListBaselines(r.Context(), "main")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.BaselinesPartial(baselines).Render(r.Context(), w)
+}
+
+func (s *Server) handlePromoteBaselinePartial(w http.ResponseWriter, r *http.Request) {
+	runID := r.URL.Query().Get("run_id")
+	if runID != "" {
+		_, _ = s.orch.PromoteBaseline(r.Context(), runID, "main")
+	}
+	baselines, _ := s.store.ListBaselines(r.Context(), "main")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.BaselinesPartial(baselines).Render(r.Context(), w)
+}
+
+func (s *Server) handleRemediationsPartial(w http.ResponseWriter, r *http.Request) {
+	rems, _ := s.store.ListRemediations(r.Context(), 15)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = templates.RemediationsPartial(rems).Render(r.Context(), w)
+}
+
+func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runID")
+	file := r.PathValue("file")
+	rel := filepath.Join(runID, file)
+	fullPath, ok := safeJoinArtifact(s.cfg.ArtifactsDir, rel)
+	if !ok {
+		http.Error(w, "invalid artifact path", http.StatusBadRequest)
+		return
+	}
+	if _, err := os.Stat(fullPath); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, fullPath)
+}
+
+// REST JSON API handlers
+
+func (s *Server) handleListRunsAPI(w http.ResponseWriter, r *http.Request) {
+	runs, err := s.store.ListRuns(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, runs)
+}
+
+func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Branch   string         `json:"branch"`
+		Mode     models.RunMode `json:"mode"`
+		Personas []string       `json:"personas"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	run, err := s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{
+		Branch:   body.Branch,
+		Mode:     body.Mode,
+		Personas: body.Personas,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) handleGetRunAPI(w http.ResponseWriter, r *http.Request) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if errors.Is(err, db.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) handleGetRunMarkdownAPI(w http.ResponseWriter, r *http.Request) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if errors.Is(err, db.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	md := triage.RenderMarkdownReport(run, s.cfg.JaegerUIURL)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	_, _ = io.WriteString(w, md)
+}
+
+func (s *Server) handleListBaselinesAPI(w http.ResponseWriter, r *http.Request) {
+	branch := r.URL.Query().Get("branch")
+	baselines, err := s.store.ListBaselines(r.Context(), branch)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, baselines)
+}
+
+func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RunID  string `json:"run_id"`
+		Branch string `json:"branch"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RunID == "" {
+		body.RunID = r.URL.Query().Get("run_id")
+	}
+	if body.RunID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
+		return
+	}
+	baselines, err := s.orch.PromoteBaseline(r.Context(), body.RunID, body.Branch)
+	if errors.Is(err, db.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, baselines)
+}
+
+func (s *Server) handleListDefectsAPI(w http.ResponseWriter, r *http.Request) {
+	defects, err := s.store.ListDefects(r.Context(), 100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, defects)
+}
+
+func (s *Server) handleCanaryStatusAPI(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.canary.Status())
+}
+
+func (s *Server) handleCanaryProbeAPI(w http.ResponseWriter, r *http.Request) {
+	run, err := s.canary.RunOnce(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error":  err.Error(),
+			"canary": s.canary.Status(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run":    run,
+		"canary": s.canary.Status(),
+	})
+}
+
+func (s *Server) handleGetChaosAPI(w http.ResponseWriter, r *http.Request) {
+	flags, err := s.orch.GetChaosFlags(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, flags)
+}
+
+func (s *Server) handlePutChaosAPI(w http.ResponseWriter, r *http.Request) {
+	var patch map[string]bool
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected JSON boolean map"})
+		return
+	}
+	flags, err := s.orch.SetChaosFlags(r.Context(), patch)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, flags)
+}
+
+func (s *Server) handleResetChaosAPI(w http.ResponseWriter, r *http.Request) {
+	flags, err := s.orch.ResetChaosFlags(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, flags)
+}
+
+func (s *Server) handleListRemediationsAPI(w http.ResponseWriter, r *http.Request) {
+	rems, err := s.store.ListRemediations(r.Context(), 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, rems)
+}
+
+func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Trigger string `json:"trigger"`
+		Action  string `json:"action"`
+		Outcome string `json:"outcome"`
+		Detail  string `json:"detail"`
+		TraceID string `json:"trace_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	ev := models.RemediationEvent{
+		ID:        fmt.Sprintf("rem-%d", time.Now().UTC().UnixNano()/1e6),
+		Trigger:   body.Trigger,
+		Action:    body.Action,
+		Outcome:   body.Outcome,
+		Detail:    body.Detail,
+		TraceID:   body.TraceID,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := s.store.SaveRemediation(r.Context(), ev); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.broker != nil {
+		s.broker.Publish("remediation-event", ev.ID)
+	}
+	writeJSON(w, http.StatusCreated, ev)
+}
+
+func (s *Server) handleWebhookReceiver(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot read body"})
+		return
+	}
+	sig := strings.TrimSpace(r.Header.Get("X-GhostUser-Signature"))
+	if !canary.VerifySignature(raw, s.cfg.WebhookSecret, sig) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid HMAC signature"})
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	payload["verified_signature"] = true
+	payload["received_at"] = time.Now().UTC().Format(time.RFC3339)
+
+	s.webhookMu.Lock()
+	s.webhookMessages = append([]map[string]any{payload}, s.webhookMessages...)
+	if len(s.webhookMessages) > 50 {
+		s.webhookMessages = s.webhookMessages[:50]
+	}
+	s.webhookMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "verified": true})
+}
+
+func (s *Server) handleListWebhooks(w http.ResponseWriter, _ *http.Request) {
+	s.webhookMu.Lock()
+	defer s.webhookMu.Unlock()
+	writeJSON(w, http.StatusOK, s.webhookMessages)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

@@ -1,0 +1,25 @@
+groups:
+  - name: ghostuser_sre_canaries
+    rules:
+      - alert: GhostUserCanaryFailing
+        expr: ghostuser_canary_consecutive_failures >= 3
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "GhostUser synthetic canary failed >= 3 consecutive probes"
+          description: "Run auto-remediation runbook ./runbooks/auto_remediate.sh"
+
+      - alert: GhostUserAPISchemaDrift
+        expr: increase(ghostuser_api_schema_drift_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "OpenAPI schema drift detected on target"
+
+      - alert: GhostUserCLSRegression
+        expr: ghostuser_cls_score > 0.10
+        labels:
+          severity: warning
+        annotations:
+          summary: "Core Web Vitals CLS exceeded 0.10 threshold"

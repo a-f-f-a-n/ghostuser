@@ -1,0 +1,137 @@
+import fs from 'node:fs';
+import { type Browser, chromium } from 'playwright';
+import { runBoundarySafetyPersona } from './personas/boundary-safety';
+import { runKeyboardA11yPersona } from './personas/keyboard-a11y';
+import { runRaceAuthPersona } from './personas/race-auth';
+import { runSubwayTunnelPersona } from './personas/subway-tunnel';
+import { runVisualStabilityPersona } from './personas/visual-stability';
+import { emitOtlpSpan, parseOrCreateTraceContext } from './tracing';
+import {
+  ALL_PERSONAS,
+  type PersonaName,
+  type PersonaRunResult,
+  type RunRequest,
+  type RunResponse,
+} from './types';
+
+function resolveChromiumLaunchOptions(): { executablePath?: string; args: string[] } {
+  const args = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+  ];
+  const explicit = process.env.CHROMIUM_EXECUTABLE_PATH?.trim();
+  if (explicit && fs.existsSync(explicit)) {
+    return { executablePath: explicit, args };
+  }
+  return { args };
+}
+
+async function launchBrowser(): Promise<Browser> {
+  const opts = resolveChromiumLaunchOptions();
+  try {
+    return await chromium.launch({ headless: true, ...opts });
+  } catch (err) {
+    // Fallback to system Google Chrome if present on host without Playwright browser cache
+    if (!opts.executablePath && fs.existsSync('/usr/bin/google-chrome')) {
+      return chromium.launch({
+        headless: true,
+        executablePath: '/usr/bin/google-chrome',
+        args: opts.args,
+      });
+    }
+    throw err;
+  }
+}
+
+export async function executePersonasRun(req: RunRequest): Promise<RunResponse> {
+  const startMs = Date.now();
+  const rootTrace = parseOrCreateTraceContext(req.traceparent);
+  const artifactsDir = req.artifacts_dir || process.env.ARTIFACTS_DIR || '/data/artifacts';
+  const requested: PersonaName[] =
+    req.personas && req.personas.length > 0 ? req.personas : [...ALL_PERSONAS];
+
+  const browser = await launchBrowser();
+  const results: PersonaRunResult[] = [];
+
+  try {
+    for (const persona of requested) {
+      const pStart = Date.now();
+      let res: PersonaRunResult;
+      switch (persona) {
+        case 'subway-tunnel':
+          res = await runSubwayTunnelPersona({
+            browser,
+            runId: req.run_id,
+            targetUrl: req.target_url,
+            artifactsDir,
+            parentTraceparent: rootTrace.traceparent,
+            mode: req.mode,
+          });
+          break;
+        case 'keyboard-a11y':
+          res = await runKeyboardA11yPersona({
+            browser,
+            runId: req.run_id,
+            targetUrl: req.target_url,
+            artifactsDir,
+            parentTraceparent: rootTrace.traceparent,
+          });
+          break;
+        case 'boundary-safety':
+          res = await runBoundarySafetyPersona({
+            browser,
+            runId: req.run_id,
+            targetUrl: req.target_url,
+            artifactsDir,
+            parentTraceparent: rootTrace.traceparent,
+          });
+          break;
+        case 'race-auth':
+          res = await runRaceAuthPersona({
+            browser,
+            runId: req.run_id,
+            targetUrl: req.target_url,
+            artifactsDir,
+            parentTraceparent: rootTrace.traceparent,
+          });
+          break;
+        case 'visual-stability':
+          res = await runVisualStabilityPersona({
+            browser,
+            runId: req.run_id,
+            targetUrl: req.target_url,
+            artifactsDir,
+            parentTraceparent: rootTrace.traceparent,
+          });
+          break;
+      }
+      results.push(res);
+
+      await emitOtlpSpan({
+        name: `persona.${persona}`,
+        traceCtx: parseOrCreateTraceContext(res.traceparent),
+        startTimeMs: pStart,
+        endTimeMs: Date.now(),
+        statusOk: res.status === 'passed',
+        attributes: {
+          'ghostuser.run_id': req.run_id,
+          'ghostuser.persona': persona,
+          'ghostuser.defects_count': res.defects.length,
+        },
+      });
+    }
+  } finally {
+    await browser.close();
+  }
+
+  const anyFailed = results.some((r) => r.status === 'failed');
+  return {
+    run_id: req.run_id,
+    target_url: req.target_url,
+    status: anyFailed ? 'failed' : 'passed',
+    duration_ms: Date.now() - startMs,
+    trace_id: rootTrace.traceId,
+    results,
+  };
+}

@@ -1,0 +1,37 @@
+[project]
+name = "ghostuser-api"
+version = "1.0.0"
+description = "GhostUser stateful OpenAPI contract, security, and concurrency fuzzer"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0",
+    "jsonschema>=4.23.0",
+    "pydantic>=2.10.0",
+    "schemathesis>=4.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+ghostuser-api = "ghostuser_api.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ghostuser_api"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

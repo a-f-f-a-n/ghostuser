@@ -1,0 +1,26 @@
+# Dependencies & build caches
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+coverage/
+target/
+
+# Environment & secrets
+.env
+*.local.env
+
+# Runtime artifacts & diagnostics
+artifacts/
+incidents/
+*.zip
+*.har
+control-plane/ghostuser
+control-plane/bin/
+
+# IDE & OS
+.DS_Store
+*.swp

@@ -1,0 +1,71 @@
+package templates
+
+import "github.com/ghostuser/control-plane/internal/models"
+
+templ DashboardPage(
+	overview OverviewData,
+	flags models.ChaosFlags,
+	runs []models.RunRecord,
+	defects []models.DefectFinding,
+	baselines []models.BaselineMetric,
+	remediations []models.RemediationEvent,
+) {
+  @Layout("Live Triage Dashboard", overview.JaegerURL) {
+    <div hx-ext="sse" sse-connect="/events" class="space-y-6">
+      <section
+        id="overview-strip"
+        hx-get="/partials/overview"
+        hx-trigger="sse:canary-tick, sse:run-completed, sse:baseline-promoted, sse:remediation-event"
+        hx-swap="innerHTML"
+      >
+        @OverviewPartial(overview)
+      </section>
+
+      <section
+        id="chaos-switchboard-box"
+        hx-get="/partials/chaos"
+        hx-trigger="sse:chaos-updated"
+        hx-swap="innerHTML"
+      >
+        @ChaosSwitchboardPartial(flags, "")
+      </section>
+
+      <section
+        id="runs-table-box"
+        hx-get="/partials/runs"
+        hx-trigger="sse:run-started, sse:run-completed, sse:canary-tick"
+        hx-swap="innerHTML"
+      >
+        @RunsTablePartial(runs, overview.JaegerURL)
+      </section>
+
+      <section
+        id="defects-table-box"
+        hx-get="/partials/defects"
+        hx-trigger="sse:run-completed"
+        hx-swap="innerHTML"
+      >
+        @DefectsTablePartial(defects, overview.JaegerURL)
+      </section>
+
+      <section class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div
+          id="baselines-box"
+          hx-get="/partials/baselines"
+          hx-trigger="sse:baseline-promoted"
+          hx-swap="innerHTML"
+        >
+          @BaselinesPartial(baselines)
+        </div>
+        <div
+          id="remediations-box"
+          hx-get="/partials/remediations"
+          hx-trigger="sse:remediation-event"
+          hx-swap="innerHTML"
+        >
+          @RemediationsPartial(remediations)
+        </div>
+      </section>
+    </div>
+  }
+}

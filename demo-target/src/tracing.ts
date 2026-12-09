@@ -1,0 +1,80 @@
+import { context, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { W3CTraceContextPropagator } from '@opentelemetry/core';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { Resource } from '@opentelemetry/resources';
+import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions';
+import type { NextFunction, Request, Response } from 'express';
+import { activeChaosNames } from './chaos';
+
+let initialized = false;
+
+export function initTracing(): void {
+  if (initialized) return;
+  initialized = true;
+
+  propagation.setGlobalPropagator(new W3CTraceContextPropagator());
+
+  const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  const resource = new Resource({
+    [ATTR_SERVICE_NAME]: process.env.OTEL_SERVICE_NAME || 'demo-target',
+  });
+
+  if (otlpEndpoint) {
+    const tracesUrl = otlpEndpoint.endsWith('/v1/traces')
+      ? otlpEndpoint
+      : `${otlpEndpoint.replace(/\/$/, '')}/v1/traces`;
+    const exporter = new OTLPTraceExporter({ url: tracesUrl });
+    const provider = new NodeTracerProvider({
+      resource,
+      spanProcessors: [new BatchSpanProcessor(exporter)],
+    });
+    provider.register();
+  } else {
+    const provider = new NodeTracerProvider({ resource });
+    provider.register();
+  }
+}
+
+export function tracingMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const tracer = trace.getTracer('northstar-demo-target');
+  const extractedCtx = propagation.extract(context.active(), req.headers);
+
+  const span = tracer.startSpan(
+    `${req.method} ${req.path}`,
+    {
+      kind: SpanKind.SERVER,
+      attributes: {
+        'http.method': req.method,
+        'http.route': req.path,
+        'http.target': req.originalUrl,
+        'ghostuser.chaos_flags': activeChaosNames().join(',') || 'none',
+      },
+    },
+    extractedCtx,
+  );
+
+  const spanCtx = span.spanContext();
+  if (spanCtx.traceId) {
+    res.setHeader('X-Trace-Id', spanCtx.traceId);
+  }
+
+  res.on('finish', () => {
+    span.setAttribute('http.status_code', res.statusCode);
+    const tenantId = (req as Request & { authUser?: { tenantId?: string } }).authUser?.tenantId;
+    if (tenantId) {
+      span.setAttribute('tenant.id', tenantId);
+    }
+    if (res.statusCode >= 500) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${res.statusCode}` });
+    } else {
+      span.setStatus({ code: SpanStatusCode.OK });
+    }
+    span.end();
+  });
+
+  context.with(trace.setSpan(extractedCtx, span), () => {
+    next();
+  });
+}

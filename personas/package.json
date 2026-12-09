@@ -1,0 +1,21 @@
+{
+  "name": "ghostuser-personas",
+  "version": "1.0.0",
+  "description": "GhostUser autonomous 5-persona Chaos Browser Engine (Playwright + CDP chaos + Axe WCAG + Core Web Vitals + W3C TraceContext)",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js serve --port 8091",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.65.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

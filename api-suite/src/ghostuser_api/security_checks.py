@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import time
+
+import httpx
+
+from .models import DefectFinding, StepResult
+from .repro import build_curl_repro
+from .tracing import TraceContext
+
+
+async def run_security_checks(
+    client: httpx.AsyncClient,
+    target_url: str,
+    token: str,
+    trace_ctx: TraceContext,
+) -> tuple[list[StepResult], list[DefectFinding]]:
+    steps: list[StepResult] = []
+    defects: list[DefectFinding] = []
+    headers = {"Authorization": f"Bearer {token}", "traceparent": trace_ctx.traceparent}
+
+    # 1. Unauthenticated 401 enforcement (fresh cookie-less client)
+    t0 = time.monotonic()
+    async with httpx.AsyncClient(timeout=10.0) as anon_client:
+        unauth_orders = await anon_client.get(
+            f"{target_url}/api/orders", headers={"traceparent": trace_ctx.traceparent}
+        )
+        unauth_transfers = await anon_client.get(
+            f"{target_url}/api/transfers", headers={"traceparent": trace_ctx.traceparent}
+        )
+    ok_401 = unauth_orders.status_code == 401 and unauth_transfers.status_code == 401
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="auth_401_enforcement",
+            status="passed" if ok_401 else "failed",
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            endpoint="/api/orders",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"orders={unauth_orders.status_code}, transfers={unauth_transfers.status_code}",
+        )
+    )
+    if not ok_401:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="security",
+                severity="critical",
+                title="Unauthenticated request bypassed 401 auth gate",
+                description=(
+                    f"Expected 401 on unauthenticated GETs; got "
+                    f"orders={unauth_orders.status_code}, transfers={unauth_transfers.status_code}"
+                ),
+                endpoint="/api/orders",
+                stack_trace="AuthBypassError: expected HTTP 401",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders"),
+            )
+        )
+
+    # 2. Cross-tenant IDOR 403 enforcement (Acme accessing Globex ord-globex-1)
+    t1 = time.monotonic()
+    idor_get = await client.get(f"{target_url}/api/orders/ord-globex-1", headers=headers)
+    idor_patch = await client.patch(
+        f"{target_url}/api/orders/ord-globex-1",
+        json={"notes": "cross-tenant probe"},
+        headers=headers,
+    )
+    ok_idor = idor_get.status_code == 403 and idor_patch.status_code == 403
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="cross_tenant_idor_403",
+            status="passed" if ok_idor else "failed",
+            duration_ms=int((time.monotonic() - t1) * 1000),
+            endpoint="/api/orders/:id",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"GET={idor_get.status_code}, PATCH={idor_patch.status_code}",
+        )
+    )
+    if not ok_idor:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="security",
+                severity="critical",
+                title="Cross-tenant IDOR vulnerability on /api/orders/ord-globex-1",
+                description=(
+                    f"Authenticated Acme tenant accessed Globex order: "
+                    f"GET={idor_get.status_code}, PATCH={idor_patch.status_code} (expected 403)."
+                ),
+                endpoint="/api/orders/:id",
+                stack_trace=f"IDORBypass: GET={idor_get.status_code} PATCH={idor_patch.status_code}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders/ord-globex-1", headers=headers),
+            )
+        )
+
+    # 3. Pagination & filter boundary safety
+    t2 = time.monotonic()
+    boundary_cases = [
+        ("limit=-1", {"limit": "-1"}, 400),
+        ("limit=999999", {"limit": "999999"}, 400),
+        ("offset=-5", {"offset": "-5"}, 400),
+        ("status=INVALID", {"status": "INVALID"}, 400),
+        ("q_sqli", {"q": "' OR '1'='1"}, 200),
+    ]
+    boundary_failures: list[str] = []
+    for label, params, expected in boundary_cases:
+        resp = await client.get(f"{target_url}/api/orders", params=params, headers=headers)
+        if resp.status_code >= 500 or (expected == 400 and resp.status_code != 400):
+            boundary_failures.append(f"{label}->{resp.status_code}")
+
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="pagination_filter_boundaries",
+            status="failed" if boundary_failures else "passed",
+            duration_ms=int((time.monotonic() - t2) * 1000),
+            endpoint="/api/orders",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail="all boundaries validated" if not boundary_failures else ", ".join(boundary_failures),
+        )
+    )
+    if boundary_failures:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="functional",
+                severity="medium",
+                title="Pagination/filter boundary validation failure on GET /api/orders",
+                description=f"Boundary checks failed: {', '.join(boundary_failures)}",
+                endpoint="/api/orders",
+                stack_trace=f"BoundaryCheckError: {', '.join(boundary_failures)}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders?limit=-1", headers=headers),
+            )
+        )
+
+    # 4. Rate limit 429 behavior using isolated X-RateLimit-Client probe header
+    t3 = time.monotonic()
+    rl_headers = {**headers, "X-RateLimit-Client": f"ghostuser-rl-{trace_ctx.span_id}"}
+    saw_429 = False
+    retry_after = ""
+    for _ in range(16):
+        resp = await client.get(f"{target_url}/api/orders", headers=rl_headers)
+        if resp.status_code == 429:
+            saw_429 = True
+            retry_after = resp.headers.get("retry-after", "")
+            break
+
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="rate_limit_429_enforcement",
+            status="passed" if saw_429 else "failed",
+            duration_ms=int((time.monotonic() - t3) * 1000),
+            endpoint="/api/orders",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"429 observed (Retry-After={retry_after})" if saw_429 else "429 not triggered",
+        )
+    )
+    if not saw_429:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="security",
+                severity="high",
+                title="Rate limit 429 not enforced on burst requests",
+                description="Sent 16 rapid requests with X-RateLimit-Client header and did not receive HTTP 429.",
+                endpoint="/api/orders",
+                stack_trace="RateLimitMissing: expected HTTP 429 within 16 requests",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders", headers=rl_headers),
+            )
+        )
+
+    return steps, defects

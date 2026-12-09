@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
+import jsonschema
+import schemathesis
+from schemathesis.engine import events
+
+from .models import DefectFinding, StepResult
+from .repro import build_curl_repro
+from .tracing import TraceContext
+
+
+async def login_as_alice(client: httpx.AsyncClient, target_url: str, trace_ctx: TraceContext) -> str:
+    resp = await client.post(
+        f"{target_url}/api/auth/login",
+        json={"email": "alice@acme.test", "password": "Password123!"},
+        headers={"traceparent": trace_ctx.traceparent},
+    )
+    resp.raise_for_status()
+    return str(resp.json()["token"])
+
+
+def _run_schemathesis_sync(
+    target_url: str,
+    token: str,
+    trace_ctx: TraceContext,
+    max_examples: int = 5,
+) -> tuple[int, list[dict[str, Any]]]:
+    cfg = schemathesis.Config.from_dict(
+        {
+            "max-time": 10,
+            "headers": {
+                "Authorization": f"Bearer {token}",
+                "traceparent": trace_ctx.traceparent,
+            },
+            "generation": {
+                "max-examples": max_examples,
+                "mode": "positive",
+                "no-shrink": True,
+            },
+            "phases": {
+                "examples": {"enabled": False},
+                "coverage": {"enabled": False},
+                "fuzzing": {"enabled": True},
+                "stateful": {"enabled": True, "max-steps": 3},
+            },
+        }
+    )
+    schema = schemathesis.openapi.from_url(
+        f"{target_url}/openapi.json",
+        config=cfg,
+        wait_for_schema=5.0,
+    )
+    # Exclude login & transfers from unbounded fuzz generation so auth/balance checks stay deterministic
+    filtered = schema.exclude(path="/api/auth/login").exclude(path="/api/transfers")
+    engine = schemathesis.engine.from_schema(filtered)
+
+    cases_executed = 0
+    failures: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for event in engine.execute():
+        if isinstance(event, events.ScenarioFinished):
+            cases_executed += len(event.recorder.cases)
+            for case_id, check_nodes in event.recorder.checks.items():
+                case_node = event.recorder.cases.get(case_id)
+                case = case_node.value if case_node else None
+                for node in check_nodes:
+                    if node.failure_info is None:
+                        continue
+                    failure = node.failure_info.failure
+                    op = failure.operation or (f"{case.method} {case.path}" if case else "UNKNOWN")
+                    dedup_key = (op, failure.title)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                    endpoint = case.path if case else op.split(" ")[-1]
+                    failures.append(
+                        {
+                            "operation": op,
+                            "endpoint": endpoint,
+                            "title": failure.title,
+                            "message": failure.message,
+                            "code": failure.code,
+                            "check_name": node.name,
+                            "curl": node.failure_info.code_sample or "",
+                        }
+                    )
+    return cases_executed, failures
+
+
+def _validate_order_against_openapi(order_obj: Any, spec: dict[str, Any]) -> str | None:
+    order_schema = spec.get("components", {}).get("schemas", {}).get("Order")
+    if not order_schema:
+        return "Missing Order schema in OpenAPI spec"
+    resolver_spec = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        **order_schema,
+    }
+    try:
+        jsonschema.validate(instance=order_obj, schema=resolver_spec)
+        return None
+    except jsonschema.ValidationError as exc:
+        return f"{exc.message} (path={list(exc.path)})"
+
+
+async def run_schema_and_stateful_checks(
+    client: httpx.AsyncClient,
+    target_url: str,
+    token: str,
+    trace_ctx: TraceContext,
+) -> tuple[list[StepResult], list[DefectFinding], int]:
+    steps: list[StepResult] = []
+    defects: list[DefectFinding] = []
+    schema_drift_count = 0
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "traceparent": trace_ctx.traceparent,
+    }
+
+    # 1. Deterministic OpenAPI contract & stateful CRUD lifecycle verification (POST -> GET -> PATCH -> DELETE)
+    t0 = time.monotonic()
+    spec_resp = await client.get(f"{target_url}/openapi.json", headers={"traceparent": trace_ctx.traceparent})
+    spec_resp.raise_for_status()
+    spec = spec_resp.json()
+
+    created_id: str | None = None
+    lifecycle_errors: list[str] = []
+
+    create_payload = {
+        "title": "GhostUser OpenAPI Contract Order",
+        "amount_cents": 4200,
+        "currency": "CAD",
+        "notes": "Stateful schema conformance probe",
+    }
+    create_resp = await client.post(f"{target_url}/api/orders", json=create_payload, headers=headers)
+    if create_resp.status_code >= 500:
+        lifecycle_errors.append(f"POST /api/orders returned HTTP {create_resp.status_code}")
+    elif create_resp.status_code != 201:
+        lifecycle_errors.append(f"POST /api/orders expected 201, got {create_resp.status_code}")
+    else:
+        body = create_resp.json()
+        created_id = body.get("id")
+        drift_err = _validate_order_against_openapi(body, spec)
+        if drift_err:
+            schema_drift_count += 1
+            defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="schema_drift",
+                    severity="critical",
+                    title="OpenAPI schema drift on POST /api/orders response",
+                    description=f"Response violated components.schemas.Order: {drift_err}",
+                    endpoint="/api/orders",
+                    stack_trace=f"SchemaDriftError: {drift_err}",
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    repro_curl=build_curl_repro(
+                        "POST", f"{target_url}/api/orders", headers=headers, body=create_payload
+                    ),
+                )
+            )
+
+    if created_id:
+        get_resp = await client.get(f"{target_url}/api/orders/{created_id}", headers=headers)
+        if get_resp.status_code == 200:
+            drift_err = _validate_order_against_openapi(get_resp.json(), spec)
+            if drift_err:
+                schema_drift_count += 1
+                defects.append(
+                    DefectFinding(
+                        persona="api-fuzzer",
+                        category="schema_drift",
+                        severity="critical",
+                        title="OpenAPI schema drift on GET /api/orders/:id response",
+                        description=f"Response violated Order schema: {drift_err}",
+                        endpoint="/api/orders/:id",
+                        stack_trace=f"SchemaDriftError: {drift_err}",
+                        trace_id=trace_ctx.trace_id,
+                        traceparent=trace_ctx.traceparent,
+                        repro_curl=build_curl_repro("GET", f"{target_url}/api/orders/{created_id}", headers=headers),
+                    )
+                )
+        elif get_resp.status_code >= 500:
+            lifecycle_errors.append(f"GET /api/orders/{created_id} returned HTTP {get_resp.status_code}")
+
+        patch_resp = await client.patch(
+            f"{target_url}/api/orders/{created_id}",
+            json={"status": "APPROVED", "version": 1},
+            headers=headers,
+        )
+        if patch_resp.status_code >= 500:
+            lifecycle_errors.append(f"PATCH /api/orders/{created_id} returned HTTP {patch_resp.status_code}")
+
+        del_resp = await client.delete(f"{target_url}/api/orders/{created_id}", headers=headers)
+        if del_resp.status_code not in (200, 204):
+            lifecycle_errors.append(f"DELETE /api/orders/{created_id} returned HTTP {del_resp.status_code}")
+
+    # Also check GET /api/orders list contract
+    list_resp = await client.get(f"{target_url}/api/orders", headers=headers)
+    if list_resp.status_code >= 500:
+        lifecycle_errors.append(f"GET /api/orders returned HTTP {list_resp.status_code}")
+    elif list_resp.status_code == 200:
+        items = list_resp.json().get("items", [])
+        if items:
+            drift_err = _validate_order_against_openapi(items[0], spec)
+            if drift_err and schema_drift_count == 0:
+                schema_drift_count += 1
+                defects.append(
+                    DefectFinding(
+                        persona="api-fuzzer",
+                        category="schema_drift",
+                        severity="critical",
+                        title="OpenAPI schema drift on GET /api/orders items",
+                        description=f"List item violated Order schema: {drift_err}",
+                        endpoint="/api/orders",
+                        stack_trace=f"SchemaDriftError: {drift_err}",
+                        trace_id=trace_ctx.trace_id,
+                        traceparent=trace_ctx.traceparent,
+                        repro_curl=build_curl_repro("GET", f"{target_url}/api/orders", headers=headers),
+                    )
+                )
+
+    for err in lifecycle_errors:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="reliability",
+                severity="critical",
+                title=f"Stateful API lifecycle failure: {err}",
+                description=err,
+                endpoint="/api/orders",
+                stack_trace=f"StatefulLifecycleError: {err}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("POST", f"{target_url}/api/orders", headers=headers, body=create_payload),
+            )
+        )
+
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="openapi_crud_contract_lifecycle",
+            status="failed" if (lifecycle_errors or schema_drift_count > 0) else "passed",
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            endpoint="/api/orders",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"schema_drift={schema_drift_count} errors={len(lifecycle_errors)}",
+        )
+    )
+
+    # 2. Run Schemathesis property-based & OpenAPI-link stateful fuzzer
+    t1 = time.monotonic()
+    cases_executed, fuzz_failures = _run_schemathesis_sync(target_url, token, trace_ctx, max_examples=5)
+    for f in fuzz_failures:
+        is_schema = "schema" in f["check_name"] or "response_schema" in f["title"].lower()
+        is_5xx = "server error" in f["title"].lower() or "500" in f["message"]
+        if is_schema:
+            schema_drift_count += 1
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="schema_drift" if is_schema else ("reliability" if is_5xx else "functional"),
+                severity="critical" if (is_schema or is_5xx) else "high",
+                title=f"Schemathesis [{f['operation']}]: {f['title']}",
+                description=f["message"][:600],
+                endpoint=f["endpoint"],
+                stack_trace=f"Schemathesis({f['code']}/{f['check_name']}): {f['message'][:300]}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=f["curl"] or build_curl_repro("GET", f"{target_url}{f['endpoint']}", headers=headers),
+            )
+        )
+
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="schemathesis_stateful_fuzz",
+            status="failed" if fuzz_failures else "passed",
+            duration_ms=int((time.monotonic() - t1) * 1000),
+            endpoint="/openapi.json",
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"cases={cases_executed} failures={len(fuzz_failures)}",
+        )
+    )
+
+    return steps, defects, schema_drift_count

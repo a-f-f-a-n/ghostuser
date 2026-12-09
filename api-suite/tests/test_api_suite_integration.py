@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from ghostuser_api.cli import execute_api_suite
+
+
+class _MockTargetState:
+    schema_drift: bool = False
+    idor_bypass: bool = False
+    balance: int = 250000
+    orders: dict[str, dict[str, Any]] = {}
+    idem: dict[str, dict[str, Any]] = {}
+    rl_count: int = 0
+
+
+def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, int]:
+    state.orders = {
+        "ord-acme-1": {
+            "id": "ord-acme-1",
+            "tenant_id": "acme",
+            "title": "Sample",
+            "amount_cents": 1000,
+            "currency": "CAD",
+            "status": "APPROVED",
+            "notes": "",
+            "scheduled_at": "2026-12-10T10:00:00Z",
+            "version": 1,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+        },
+        "ord-globex-1": {
+            "id": "ord-globex-1",
+            "tenant_id": "globex",
+            "title": "Secret",
+            "amount_cents": 9000,
+            "currency": "USD",
+            "status": "APPROVED",
+            "notes": "",
+            "scheduled_at": "2026-12-10T10:00:00Z",
+            "version": 1,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+        },
+    }
+
+    lock = threading.Lock()
+
+    class MockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+            self.send_response(code)
+            if payload is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _authed(self) -> bool:
+            return self.headers.get("Authorization") == "Bearer tok-alice"
+
+        def do_GET(self) -> None:
+            path = self.path.split("?")[0]
+            if path == "/openapi.json":
+                spec = {
+                    "openapi": "3.0.3",
+                    "info": {"title": "Mock", "version": "1.0.0"},
+                    "components": {
+                        "schemas": {
+                            "Order": {
+                                "type": "object",
+                                "required": ["id", "amount_cents", "currency", "status"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "amount_cents": {"type": "integer"},
+                                    "currency": {"type": "string", "enum": ["CAD", "USD", "EUR"]},
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["PENDING", "APPROVED", "SETTLED", "CANCELLED"],
+                                    },
+                                },
+                            }
+                        }
+                    },
+                    "paths": {"/api/health": {"get": {"responses": {"200": {"description": "ok"}}}}},
+                }
+                self._json(200, spec)
+                return
+            if path == "/api/health":
+                self._json(200, {"status": "ok"})
+                return
+            if not self._authed():
+                self._json(401, {"error": "unauthorized", "message": "auth required"})
+                return
+            if path == "/api/orders":
+                if self.headers.get("X-RateLimit-Client"):
+                    with lock:
+                        state.rl_count += 1
+                        if state.rl_count > 12:
+                            self._json(429, {"error": "rate_limit", "message": "too many"})
+                            return
+                if (
+                    "limit=-1" in self.path
+                    or "limit=999999" in self.path
+                    or "offset=-5" in self.path
+                    or "status=INVALID" in self.path
+                ):
+                    self._json(400, {"error": "bad_request", "message": "invalid query"})
+                    return
+                items = [o for o in state.orders.values() if o["tenant_id"] == "acme"]
+                if state.schema_drift and items:
+                    drifted = dict(items[0])
+                    drifted["amount_cents"] = str(drifted["amount_cents"])
+                    drifted.pop("currency", None)
+                    items[0] = drifted
+                self._json(200, {"items": items, "total": len(items), "limit": 20, "offset": 0})
+                return
+            if path.startswith("/api/orders/"):
+                oid = path.rsplit("/", 1)[-1]
+                order = state.orders.get(oid)
+                if not order:
+                    self._json(404, {"error": "not_found", "message": "missing"})
+                    return
+                if order["tenant_id"] != "acme" and not state.idor_bypass:
+                    self._json(403, {"error": "forbidden", "message": "forbidden"})
+                    return
+                out = dict(order)
+                if state.schema_drift:
+                    out["amount_cents"] = str(out["amount_cents"])
+                    out.pop("currency", None)
+                self._json(200, out)
+                return
+            if path == "/api/transfers":
+                self._json(200, {"items": [], "balance_cents": state.balance})
+                return
+            self._json(404, {"error": "not_found", "message": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if self.path == "/api/auth/login":
+                self._json(
+                    200,
+                    {"token": "tok-alice", "csrf_token": "csrf", "user": {"id": "u1", "balance_cents": state.balance}},
+                )
+                return
+            if not self._authed():
+                self._json(401, {"error": "unauthorized", "message": "auth required"})
+                return
+            if self.path == "/api/orders":
+                with lock:
+                    oid = f"ord-acme-{len(state.orders) + 10}"
+                    order = {
+                        "id": oid,
+                        "tenant_id": "acme",
+                        "title": data.get("title", "Order"),
+                        "amount_cents": data.get("amount_cents", 100),
+                        "currency": data.get("currency", "CAD"),
+                        "status": "PENDING",
+                        "notes": data.get("notes", ""),
+                        "scheduled_at": "2026-12-10T10:00:00Z",
+                        "version": 1,
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "updated_at": "2026-12-01T00:00:00Z",
+                    }
+                    state.orders[oid] = order
+                out = dict(order)
+                if state.schema_drift:
+                    out["amount_cents"] = str(out["amount_cents"])
+                    out.pop("currency", None)
+                self._json(201, out)
+                return
+            if self.path == "/api/transfers":
+                idem_key = self.headers.get("Idempotency-Key")
+                amt = int(data.get("amount_cents", 0))
+                with lock:
+                    if idem_key and idem_key in state.idem:
+                        self._json(200, state.idem[idem_key])
+                        return
+                    state.balance -= amt
+                    tx = {
+                        "id": f"tx-{len(state.idem) + 1}-{state.balance}",
+                        "amount_cents": amt,
+                        "balance_after_cents": state.balance,
+                    }
+                    if idem_key:
+                        state.idem[idem_key] = tx
+                self._json(201, tx)
+                return
+            self._json(404, {"error": "not_found", "message": "not found"})
+
+        def do_PATCH(self) -> None:
+            if not self._authed():
+                self._json(401, {"error": "unauthorized", "message": "auth required"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            oid = self.path.rsplit("/", 1)[-1]
+            with lock:
+                order = state.orders.get(oid)
+                if not order:
+                    self._json(404, {"error": "not_found", "message": "missing"})
+                    return
+                if order["tenant_id"] != "acme" and not state.idor_bypass:
+                    self._json(403, {"error": "forbidden", "message": "forbidden"})
+                    return
+                if "version" in data and data["version"] != order["version"]:
+                    self._json(409, {"error": "conflict", "message": "stale version"})
+                    return
+                order["version"] += 1
+                order["status"] = data.get("status", order["status"])
+                self._json(200, order)
+
+        def do_DELETE(self) -> None:
+            if not self._authed():
+                self._json(401, {"error": "unauthorized", "message": "auth required"})
+                return
+            oid = self.path.rsplit("/", 1)[-1]
+            with lock:
+                state.orders.pop(oid, None)
+            self.send_response(204)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, server.server_address[1]
+
+
+def test_api_suite_clean_and_drift_detection() -> None:
+    state = _MockTargetState()
+    server, port = _start_mock_target(state)
+    try:
+        clean = asyncio.run(execute_api_suite(f"http://127.0.0.1:{port}", "test-clean"))
+        assert clean.status == "passed"
+        assert clean.schema_drift_count == 0
+        assert len(clean.defects) == 0
+
+        state.schema_drift = True
+        state.idor_bypass = True
+        drifted = asyncio.run(execute_api_suite(f"http://127.0.0.1:{port}", "test-drift"))
+        assert drifted.status == "failed"
+        assert drifted.schema_drift_count >= 1
+        categories = {d.category for d in drifted.defects}
+        assert "schema_drift" in categories
+        assert "security" in categories
+    finally:
+        server.shutdown()
