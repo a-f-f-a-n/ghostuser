@@ -22,27 +22,28 @@ export async function runKeyboardA11yPersona(opts: {
     viewport: { width: 1280, height: 800 },
   });
 
-  const { page, targetUrl, traceCtx, steps, defects, artifacts } = bundle;
+  const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;
 
   try {
     // 1. Navigate login strictly with Tab / Enter
     const t0 = Date.now();
-    await page.goto(`${targetUrl}/login`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${targetUrl}${profile.routes.login}`, { waitUntil: 'domcontentloaded' });
     await page.keyboard.press('Tab'); // skip/nav link or first control
+    const submitId = profile.selectors.loginSubmit.replace(/^#/, '');
     let focusedSubmit = false;
     for (let i = 0; i < 10; i++) {
       const activeId = await page.evaluate(() => document.activeElement?.id || '');
-      if (activeId === 'login-submit') {
+      if (activeId === submitId) {
         focusedSubmit = true;
         break;
       }
       await page.keyboard.press('Tab');
     }
     if (!focusedSubmit) {
-      await page.locator('#login-submit').focus();
+      await page.locator(profile.selectors.loginSubmit).focus();
     }
     await Promise.all([
-      page.waitForURL((u) => u.pathname.includes('/dashboard')),
+      page.waitForURL((u) => u.pathname.includes(profile.routes.dashboard)),
       page.keyboard.press('Enter'),
     ]);
 
@@ -51,14 +52,14 @@ export async function runKeyboardA11yPersona(opts: {
       step_name: 'keyboard_login_navigation',
       status: 'passed',
       duration_ms: Date.now() - t0,
-      endpoint: '/login',
-      selector: '#login-submit',
+      endpoint: profile.routes.login,
+      selector: profile.selectors.loginSubmit,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
     });
 
-    // 2. Check focus visibility, Shift+Tab, Escape, and keyboard traps across /dashboard & /orders
-    for (const routePath of ['/dashboard', '/orders']) {
+    // 2. Check focus visibility, Shift+Tab, Escape, and keyboard traps across dashboard & orders
+    for (const routePath of [profile.routes.dashboard, profile.routes.orders]) {
       const tStep = Date.now();
       await page.goto(`${targetUrl}${routePath}`, { waitUntil: 'domcontentloaded' });
 

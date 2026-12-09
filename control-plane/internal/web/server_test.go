@@ -121,4 +121,19 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 	if goodRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on valid HMAC, got %d", goodRec.Code)
 	}
+
+	// 5. Explicit 400 Bad Request on malformed JSON
+	badTrigger := httptest.NewRequest(http.MethodPost, "/api/v1/runs/trigger", strings.NewReader("{bad-json"))
+	badTriggerRec := httptest.NewRecorder()
+	handler.ServeHTTP(badTriggerRec, badTrigger)
+	if badTriggerRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed trigger JSON, got %d", badTriggerRec.Code)
+	}
+
+	badPromote := httptest.NewRequest(http.MethodPost, "/api/v1/baselines/promote", strings.NewReader("{bad-json"))
+	badPromoteRec := httptest.NewRecorder()
+	handler.ServeHTTP(badPromoteRec, badPromote)
+	if badPromoteRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed promote JSON, got %d", badPromoteRec.Code)
+	}
 }

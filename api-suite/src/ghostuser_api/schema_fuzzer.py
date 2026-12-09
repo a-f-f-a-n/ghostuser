@@ -9,14 +9,21 @@ import schemathesis
 from schemathesis.engine import events
 
 from .models import DefectFinding, StepResult
+from .profile import TargetProfile, load_target_profile
 from .repro import build_curl_repro
 from .tracing import TraceContext
 
 
-async def login_as_alice(client: httpx.AsyncClient, target_url: str, trace_ctx: TraceContext) -> str:
+async def login_as_alice(
+    client: httpx.AsyncClient,
+    target_url: str,
+    trace_ctx: TraceContext,
+    profile: TargetProfile | None = None,
+) -> str:
+    prof = profile or load_target_profile()
     resp = await client.post(
-        f"{target_url}/api/auth/login",
-        json={"email": "alice@acme.test", "password": "Password123!"},
+        f"{target_url}{prof.routes.api_login}",
+        json={"email": prof.auth.email, "password": prof.auth.password},
         headers={"traceparent": trace_ctx.traceparent},
     )
     resp.raise_for_status()
@@ -28,7 +35,9 @@ def _run_schemathesis_sync(
     token: str,
     trace_ctx: TraceContext,
     max_examples: int = 5,
+    profile: TargetProfile | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
+    prof = profile or load_target_profile()
     cfg = schemathesis.Config.from_dict(
         {
             "max-time": 5,
@@ -50,12 +59,12 @@ def _run_schemathesis_sync(
         }
     )
     schema = schemathesis.openapi.from_url(
-        f"{target_url}/openapi.json",
+        f"{target_url}{prof.routes.openapi}",
         config=cfg,
         wait_for_schema=5.0,
     )
     # Exclude login & transfers from unbounded fuzz generation so auth/balance checks stay deterministic
-    filtered = schema.exclude(path="/api/auth/login").exclude(path="/api/transfers")
+    filtered = schema.exclude(path=prof.routes.api_login).exclude(path=prof.routes.api_transfers)
     engine = schemathesis.engine.from_schema(filtered)
 
     cases_executed = 0

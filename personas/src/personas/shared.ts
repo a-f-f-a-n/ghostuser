@@ -1,5 +1,6 @@
 import type { Browser, BrowserContext, Page } from 'playwright';
 import { type ConsoleRecord, preparePersonaArtifacts, writeConsoleLog } from '../artifacts';
+import { loadTargetProfile, type TargetProfile } from '../profile';
 import { parseOrCreateTraceContext, type TraceContext } from '../tracing';
 import type { DefectFinding, PersonaName, StepResult, WebVitals } from '../types';
 import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../vitals';
@@ -7,6 +8,7 @@ import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../vitals';
 export interface PersonaContextBundle {
   persona: PersonaName;
   targetUrl: string;
+  profile: TargetProfile;
   traceCtx: TraceContext;
   context: BrowserContext;
   page: Page;
@@ -32,6 +34,7 @@ export async function createPersonaContext(opts: {
 }): Promise<PersonaContextBundle> {
   const traceCtx = parseOrCreateTraceContext(opts.parentTraceparent);
   const artifacts = await preparePersonaArtifacts(opts.artifactsDir, opts.runId, opts.persona);
+  const profile = loadTargetProfile();
 
   const context = await opts.browser.newContext({
     viewport: opts.viewport ?? { width: 1280, height: 800 },
@@ -83,6 +86,7 @@ export async function createPersonaContext(opts: {
   return {
     persona: opts.persona,
     targetUrl: opts.targetUrl.replace(/\/$/, ''),
+    profile,
     traceCtx,
     context,
     page,
@@ -100,18 +104,18 @@ export async function loginAsAlice(bundle: PersonaContextBundle): Promise<{
   csrfToken: string;
   initialBalanceCents: number;
 }> {
-  const { page, targetUrl } = bundle;
-  await page.goto(`${targetUrl}/login`, { waitUntil: 'domcontentloaded' });
-  await page.fill('#email', 'alice@acme.test');
-  await page.fill('#password', 'Password123!');
+  const { page, targetUrl, profile } = bundle;
+  await page.goto(`${targetUrl}${profile.routes.login}`, { waitUntil: 'domcontentloaded' });
+  await page.fill(profile.selectors.loginEmail, profile.auth.email);
+  await page.fill(profile.selectors.loginPassword, profile.auth.password);
   await Promise.all([
-    page.waitForURL((u) => u.pathname.includes('/dashboard')),
-    page.click('#login-submit'),
+    page.waitForURL((u) => u.pathname.includes(profile.routes.dashboard)),
+    page.click(profile.selectors.loginSubmit),
   ]);
 
   // Also obtain Bearer token + CSRF token via API inside the same session
-  const authRes = await page.request.post(`${targetUrl}/api/auth/login`, {
-    data: { email: 'alice@acme.test', password: 'Password123!' },
+  const authRes = await page.request.post(`${targetUrl}${profile.routes.apiLogin}`, {
+    data: { email: profile.auth.email, password: profile.auth.password },
     headers: { traceparent: bundle.traceCtx.traceparent },
   });
   const authJson = (await authRes.json()) as {

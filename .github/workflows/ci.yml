@@ -115,18 +115,28 @@ jobs:
       - name: Run GhostUser Personas, API Fuzzer, Java Contract Suite & PR Gate
         id: gate
         run: |
-          set +e
           mkdir -p ghostuser-artifacts
           PORT=3000 node demo-target/dist/server.js >/tmp/demo-target.log 2>&1 &
           TARGET_PID=$!
           trap "kill $TARGET_PID 2>/dev/null || true" EXIT
 
+          READY=0
           for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:3000/api/health >/dev/null && break
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
             sleep 0.5
           done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: demo-target failed health check"
+            cat /tmp/demo-target.log
+            exit 1
+          fi
 
+          set +e
           GHOSTUSER_TARGET_URL=http://127.0.0.1:3000 mvn -f java-contract-tests/pom.xml -B test
+          JAVA_EXIT=$?
 
           node personas/dist/index.js run \
             --target http://127.0.0.1:3000 \
@@ -134,23 +144,39 @@ jobs:
             --personas all \
             --artifacts-dir ./ghostuser-artifacts \
             --out ./ghostuser-artifacts/personas-report.json
+          PERSONAS_EXIT=$?
 
           uv run --project api-suite ghostuser-api run \
             --target http://127.0.0.1:3000 \
             --run-id "ci-${GITHUB_RUN_ID:-local}" \
             --report ./ghostuser-artifacts/api-report.json
+          API_EXIT=$?
 
-          ./ghostuser-gate gate \
-            --personas-report ./ghostuser-artifacts/personas-report.json \
-            --api-report ./ghostuser-artifacts/api-report.json \
-            --baseline ./baselines/main-baseline.json \
-            --branch "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-pr}}" \
-            --target http://127.0.0.1:3000 \
-            --markdown-out ./ghostuser-artifacts/triage-report.md \
-            --testplan-out ./ghostuser-artifacts/qa-test-plan.md
-          GATE_EXIT=$?
+          GATE_EXIT=1
+          if [ -f ./ghostuser-artifacts/personas-report.json ] && [ -f ./ghostuser-artifacts/api-report.json ]; then
+            ./ghostuser-gate gate \
+              --personas-report ./ghostuser-artifacts/personas-report.json \
+              --api-report ./ghostuser-artifacts/api-report.json \
+              --baseline ./baselines/main-baseline.json \
+              --branch "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-pr}}" \
+              --target http://127.0.0.1:3000 \
+              --markdown-out ./ghostuser-artifacts/triage-report.md \
+              --testplan-out ./ghostuser-artifacts/qa-test-plan.md
+            GATE_EXIT=$?
+          else
+            echo "ERROR: missing personas-report.json or api-report.json"
+          fi
+          set -e
+
+          echo "java_exit=$JAVA_EXIT" >> "$GITHUB_OUTPUT"
+          echo "personas_exit=$PERSONAS_EXIT" >> "$GITHUB_OUTPUT"
+          echo "api_exit=$API_EXIT" >> "$GITHUB_OUTPUT"
           echo "gate_exit=$GATE_EXIT" >> "$GITHUB_OUTPUT"
-          exit $GATE_EXIT
+
+          if [ "$JAVA_EXIT" -ne 0 ] || [ "$PERSONAS_EXIT" -ne 0 ] || [ "$API_EXIT" -ne 0 ] || [ "$GATE_EXIT" -ne 0 ]; then
+            echo "CI Gate failed (java=$JAVA_EXIT personas=$PERSONAS_EXIT api=$API_EXIT gate=$GATE_EXIT)"
+            exit 1
+          fi
 
       - name: Upload Playwright traces, HARs, screenshots & triage reports
         if: always()

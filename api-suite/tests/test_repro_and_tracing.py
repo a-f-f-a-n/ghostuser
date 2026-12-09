@@ -41,3 +41,24 @@ def test_api_suite_response_model_serialization() -> None:
     data = resp.model_dump()
     assert data["schema_drift_count"] == 0
     assert data["status"] == "passed"
+
+
+def test_load_target_profile_overrides(tmp_path) -> None:
+    from ghostuser_api.profile import load_target_profile
+
+    default_prof = load_target_profile()
+    assert default_prof.routes.api_orders == "/api/orders"
+    assert default_prof.idor.cross_tenant_order_id == "ord-globex-1"
+
+    cfg_file = tmp_path / "profile.json"
+    cfg_file.write_text(
+        '{"routes": {"apiOrders": "/v2/orders"}, '
+        '"auth": {"email": "qa@other.test"}, '
+        '"idor": {"crossTenantOrderId": "ord-999"}}',
+        encoding="utf-8",
+    )
+    custom = load_target_profile(str(cfg_file))
+    assert custom.routes.api_orders == "/v2/orders"
+    assert custom.routes.api_transfers == "/api/transfers"
+    assert custom.auth.email == "qa@other.test"
+    assert custom.idor.cross_tenant_order_id == "ord-999"

@@ -5,6 +5,7 @@ import time
 import httpx
 
 from .models import DefectFinding, StepResult
+from .profile import TargetProfile, load_target_profile
 from .repro import build_curl_repro
 from .tracing import TraceContext
 
@@ -14,7 +15,9 @@ async def run_security_checks(
     target_url: str,
     token: str,
     trace_ctx: TraceContext,
+    profile: TargetProfile | None = None,
 ) -> tuple[list[StepResult], list[DefectFinding]]:
+    prof = profile or load_target_profile()
     steps: list[StepResult] = []
     defects: list[DefectFinding] = []
     headers = {"Authorization": f"Bearer {token}", "traceparent": trace_ctx.traceparent}
@@ -23,10 +26,10 @@ async def run_security_checks(
     t0 = time.monotonic()
     async with httpx.AsyncClient(timeout=10.0) as anon_client:
         unauth_orders = await anon_client.get(
-            f"{target_url}/api/orders", headers={"traceparent": trace_ctx.traceparent}
+            f"{target_url}{prof.routes.api_orders}", headers={"traceparent": trace_ctx.traceparent}
         )
         unauth_transfers = await anon_client.get(
-            f"{target_url}/api/transfers", headers={"traceparent": trace_ctx.traceparent}
+            f"{target_url}{prof.routes.api_transfers}", headers={"traceparent": trace_ctx.traceparent}
         )
     ok_401 = unauth_orders.status_code == 401 and unauth_transfers.status_code == 401
     steps.append(
@@ -35,7 +38,7 @@ async def run_security_checks(
             step_name="auth_401_enforcement",
             status="passed" if ok_401 else "failed",
             duration_ms=int((time.monotonic() - t0) * 1000),
-            endpoint="/api/orders",
+            endpoint=prof.routes.api_orders,
             trace_id=trace_ctx.trace_id,
             traceparent=trace_ctx.traceparent,
             detail=f"orders={unauth_orders.status_code}, transfers={unauth_transfers.status_code}",
@@ -52,19 +55,20 @@ async def run_security_checks(
                     f"Expected 401 on unauthenticated GETs; got "
                     f"orders={unauth_orders.status_code}, transfers={unauth_transfers.status_code}"
                 ),
-                endpoint="/api/orders",
+                endpoint=prof.routes.api_orders,
                 stack_trace="AuthBypassError: expected HTTP 401",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders"),
+                repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_orders}"),
             )
         )
 
-    # 2. Cross-tenant IDOR 403 enforcement (Acme accessing Globex ord-globex-1)
+    # 2. Cross-tenant IDOR 403 enforcement
     t1 = time.monotonic()
-    idor_get = await client.get(f"{target_url}/api/orders/ord-globex-1", headers=headers)
+    idor_id = prof.idor.cross_tenant_order_id
+    idor_get = await client.get(f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers)
     idor_patch = await client.patch(
-        f"{target_url}/api/orders/ord-globex-1",
+        f"{target_url}{prof.routes.api_orders}/{idor_id}",
         json={"notes": "cross-tenant probe"},
         headers=headers,
     )
@@ -75,7 +79,7 @@ async def run_security_checks(
             step_name="cross_tenant_idor_403",
             status="passed" if ok_idor else "failed",
             duration_ms=int((time.monotonic() - t1) * 1000),
-            endpoint="/api/orders/:id",
+            endpoint=f"{prof.routes.api_orders}/:id",
             trace_id=trace_ctx.trace_id,
             traceparent=trace_ctx.traceparent,
             detail=f"GET={idor_get.status_code}, PATCH={idor_patch.status_code}",
@@ -87,7 +91,7 @@ async def run_security_checks(
                 persona="api-fuzzer",
                 category="security",
                 severity="critical",
-                title="Cross-tenant IDOR vulnerability on /api/orders/ord-globex-1",
+                title=f"Cross-tenant IDOR vulnerability on {prof.routes.api_orders}/{idor_id}",
                 description=(
                     f"Authenticated Acme tenant accessed Globex order: "
                     f"GET={idor_get.status_code}, PATCH={idor_patch.status_code} (expected 403)."

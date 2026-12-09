@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { preparePersonaArtifacts } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
+import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { parseOrCreateTraceContext } from '../src/tracing';
 
@@ -61,6 +62,34 @@ describe('GhostUser Personas Engine Unit Tests', () => {
       expect(paths.screenshotRel).toBe('run_2026_1/subway-tunnel_failure.png');
       const stat = await fs.stat(paths.runDir);
       expect(stat.isDirectory()).toBe(true);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('loads default and custom TargetProfile overrides', async () => {
+    const def = loadTargetProfile();
+    expect(def.routes.login).toBe('/login');
+    expect(def.idor.crossTenantOrderId).toBe('ord-globex-1');
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ghostuser-prof-'));
+    const profPath = path.join(tmp, 'profile.json');
+    try {
+      await fs.writeFile(
+        profPath,
+        JSON.stringify({
+          routes: { login: '/signin', apiOrders: '/v2/invoices' },
+          auth: { email: 'qa@custom.test' },
+          idor: { crossTenantOrderId: 'inv-other-99' },
+        }),
+        'utf8',
+      );
+      const custom = loadTargetProfile(profPath);
+      expect(custom.routes.login).toBe('/signin');
+      expect(custom.routes.apiOrders).toBe('/v2/invoices');
+      expect(custom.routes.dashboard).toBe('/dashboard');
+      expect(custom.auth.email).toBe('qa@custom.test');
+      expect(custom.idor.crossTenantOrderId).toBe('inv-other-99');
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

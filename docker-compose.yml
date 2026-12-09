@@ -20,7 +20,7 @@ services:
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
     ports:
-      - "16686:16686"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:16686:16686"
     networks:
       - ghostuser
 
@@ -30,8 +30,8 @@ services:
     volumes:
       - ./observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:4317:4317"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:4318:4318"
     depends_on:
       - jaeger
     networks:
@@ -45,7 +45,7 @@ services:
       OTEL_SERVICE_NAME: demo-target
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     ports:
-      - "3000:3000"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:3000:3000"
     depends_on:
       - otel-collector
     healthcheck:
@@ -68,7 +68,7 @@ services:
     volumes:
       - ghostuser_artifacts:/data/artifacts
     ports:
-      - "8091:8091"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:8091:8091"
     depends_on:
       demo-target:
         condition: service_healthy
@@ -84,7 +84,7 @@ services:
     volumes:
       - ghostuser_artifacts:/data/artifacts
     ports:
-      - "8092:8092"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:8092:8092"
     depends_on:
       demo-target:
         condition: service_healthy
@@ -111,7 +111,7 @@ services:
     volumes:
       - ghostuser_artifacts:/data/artifacts
     ports:
-      - "8080:8080"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -150,7 +150,7 @@ services:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
-      - "9090:9090"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:9090:9090"
     depends_on:
       control-plane:
         condition: service_healthy
@@ -160,15 +160,17 @@ services:
   grafana:
     image: mirror.gcr.io/grafana/grafana:11.4.0
     environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_SECURITY_ADMIN_USER: "${GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-ghostuser-local-dev}"
+      GF_AUTH_ANONYMOUS_ENABLED: "${GF_AUTH_ANONYMOUS_ENABLED:-false}"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "${GF_AUTH_ANONYMOUS_ORG_ROLE:-Viewer}"
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3001:3000"
+      - "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:3001:3000"
     depends_on:
       - prometheus
       - jaeger

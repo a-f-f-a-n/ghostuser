@@ -28,33 +28,34 @@ export async function runRaceAuthPersona(opts: {
   });
 
   try {
+    const { profile } = bundle;
     const auth1 = await loginAsAlice(bundle);
     const page2 = await ctx2.newPage();
-    const auth2Res = await page2.request.post(`${targetUrl}/api/auth/login`, {
-      data: { email: 'alice@acme.test', password: 'Password123!' },
+    const auth2Res = await page2.request.post(`${targetUrl}${profile.routes.apiLogin}`, {
+      data: { email: profile.auth.email, password: profile.auth.password },
       headers: { traceparent: traceCtx.traceparent },
     });
     const auth2 = (await auth2Res.json()) as { token: string };
 
     // 1. Parallel isolated contexts executing simultaneous transfers (lost-update / double-spend check)
     const t0 = Date.now();
-    const beforeRes = await page.request.get(`${targetUrl}/api/transfers`, {
+    const beforeRes = await page.request.get(`${targetUrl}${profile.routes.apiTransfers}`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
     });
     const beforeBalance = ((await beforeRes.json()) as { balance_cents: number }).balance_cents;
 
     const [txA, txB] = await Promise.all([
-      page.request.post(`${targetUrl}/api/transfers`, {
+      page.request.post(`${targetUrl}${profile.routes.apiTransfers}`, {
         headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
         data: { recipient: 'Parallel Tab A', amount_cents: 2000, currency: 'CAD' },
       }),
-      page2.request.post(`${targetUrl}/api/transfers`, {
+      page2.request.post(`${targetUrl}${profile.routes.apiTransfers}`, {
         headers: { Authorization: `Bearer ${auth2.token}`, traceparent: traceCtx.traceparent },
         data: { recipient: 'Parallel Tab B', amount_cents: 2000, currency: 'CAD' },
       }),
     ]);
 
-    const afterRes = await page.request.get(`${targetUrl}/api/transfers`, {
+    const afterRes = await page.request.get(`${targetUrl}${profile.routes.apiTransfers}`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
     });
     const afterBalance = ((await afterRes.json()) as { balance_cents: number }).balance_cents;
@@ -62,7 +63,7 @@ export async function runRaceAuthPersona(opts: {
     const actualDrop = beforeBalance - afterBalance;
 
     if (expectedDrop > 0 && actualDrop !== expectedDrop) {
-      await page.goto(`${targetUrl}/transfers`, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${targetUrl}${profile.routes.transfers}`, { waitUntil: 'domcontentloaded' });
       const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
         selector: '#current-balance',
         title: `Race condition lost update: expected -${expectedDrop}c, actual -${actualDrop}c`,
@@ -119,24 +120,24 @@ export async function runRaceAuthPersona(opts: {
 
     // 2. Parallel conflicting PATCH /api/orders/:id optimistic lock check
     const t1 = Date.now();
-    const tempOrderRes = await page.request.post(`${targetUrl}/api/orders`, {
+    const tempOrderRes = await page.request.post(`${targetUrl}${profile.routes.apiOrders}`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
       data: { title: 'Race Lock Probe Order', amount_cents: 5000, currency: 'CAD' },
     });
     if (tempOrderRes.status() === 201) {
       const tempOrder = (await tempOrderRes.json()) as { id: string; version: number };
       const [patchA, patchB] = await Promise.all([
-        page.request.patch(`${targetUrl}/api/orders/${tempOrder.id}`, {
+        page.request.patch(`${targetUrl}${profile.routes.apiOrders}/${tempOrder.id}`, {
           headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
           data: { status: 'APPROVED', version: tempOrder.version },
         }),
-        page2.request.patch(`${targetUrl}/api/orders/${tempOrder.id}`, {
+        page2.request.patch(`${targetUrl}${profile.routes.apiOrders}/${tempOrder.id}`, {
           headers: { Authorization: `Bearer ${auth2.token}`, traceparent: traceCtx.traceparent },
           data: { status: 'CANCELLED', version: tempOrder.version },
         }),
       ]);
 
-      await page.request.delete(`${targetUrl}/api/orders/${tempOrder.id}`, {
+      await page.request.delete(`${targetUrl}${profile.routes.apiOrders}/${tempOrder.id}`, {
         headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
       });
 
@@ -146,7 +147,7 @@ export async function runRaceAuthPersona(opts: {
           step_name: 'optimistic_lock_conflict_check',
           status: 'failed',
           duration_ms: Date.now() - t1,
-          endpoint: '/api/orders/:id',
+          endpoint: `${profile.routes.apiOrders}/:id`,
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           detail: 'Both concurrent PATCH requests with version=1 returned 200 (lost update)',
@@ -157,20 +158,20 @@ export async function runRaceAuthPersona(opts: {
           severity: 'high',
           title: 'Optimistic lock bypassed on concurrent PATCH /api/orders/:id',
           description: `Two concurrent PATCH requests with version=${tempOrder.version} both returned HTTP 200 instead of 409 Conflict for the loser.`,
-          endpoint: '/api/orders/:id',
+          endpoint: `${profile.routes.apiOrders}/:id`,
           selector: 'table',
           stack_trace: `LostUpdate: concurrent PATCH both returned 200 for version=${tempOrder.version}`,
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
             method: 'PATCH',
-            url: `${targetUrl}/api/orders/ord-acme-1`,
+            url: `${targetUrl}${profile.routes.apiOrders}/${profile.idor.ownOrderId}`,
             headers: { Authorization: 'Bearer <TOKEN>' },
             body: { status: 'APPROVED', version: 1 },
           }),
           repro_playwright: buildPlaywrightRepro({
             targetUrl,
-            path: '/orders',
+            path: profile.routes.orders,
             actionNote: 'Send two parallel PATCH requests with identical version and assert one gets 409',
           }),
         });
@@ -180,7 +181,7 @@ export async function runRaceAuthPersona(opts: {
           step_name: 'optimistic_lock_conflict_check',
           status: 'passed',
           duration_ms: Date.now() - t1,
-          endpoint: '/api/orders/:id',
+          endpoint: `${profile.routes.apiOrders}/:id`,
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           detail: `Conflict statuses: [${patchA.status()}, ${patchB.status()}]`,
@@ -188,18 +189,19 @@ export async function runRaceAuthPersona(opts: {
       }
     }
 
-    // 3. Cross-tenant IDOR URL + API tampering (Acme user Alice accessing Globex ord-globex-1)
+    // 3. Cross-tenant IDOR URL + API tampering
     const t2 = Date.now();
-    const idorApiRes = await page.request.get(`${targetUrl}/api/orders/ord-globex-1`, {
+    const targetIdorId = profile.idor.crossTenantOrderId;
+    const idorApiRes = await page.request.get(`${targetUrl}${profile.routes.apiOrders}/${targetIdorId}`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
     });
-    const idorWebRes = await page.request.get(`${targetUrl}/orders/ord-globex-1`, {
+    const idorWebRes = await page.request.get(`${targetUrl}${profile.routes.orders}/${targetIdorId}`, {
       headers: { traceparent: traceCtx.traceparent },
     });
     const webStatus = idorWebRes.status();
 
     if (idorApiRes.status() !== 403 || webStatus !== 403) {
-      await page.goto(`${targetUrl}/orders/ord-globex-1`, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await page.goto(`${targetUrl}${profile.routes.orders}/${targetIdorId}`, { waitUntil: 'domcontentloaded' }).catch(() => {});
       const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
         selector: 'main',
         title: `Cross-tenant IDOR leak (API=${idorApiRes.status()}, Web=${webStatus})`,
@@ -210,33 +212,33 @@ export async function runRaceAuthPersona(opts: {
         step_name: 'cross_tenant_idor_boundary',
         status: 'failed',
         duration_ms: Date.now() - t2,
-        endpoint: '/api/orders/:id',
+        endpoint: `${profile.routes.apiOrders}/:id`,
         selector: 'main',
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
-        detail: `Alice (acme) accessed ord-globex-1: API=${idorApiRes.status()} Web=${webStatus}`,
+        detail: `User accessed ${targetIdorId}: API=${idorApiRes.status()} Web=${webStatus}`,
       });
       defects.push({
         persona: 'race-auth',
         category: 'security',
         severity: 'critical',
-        title: 'Cross-tenant IDOR vulnerability exposes Globex order to Acme user',
-        description: `Tenant 'acme' user accessed 'ord-globex-1' (tenant 'globex'). Expected 403 Forbidden, received API=${idorApiRes.status()}, Web=${webStatus}.`,
-        endpoint: '/api/orders/:id',
+        title: `Cross-tenant IDOR vulnerability exposes ${targetIdorId}`,
+        description: `User accessed '${targetIdorId}'. Expected 403 Forbidden, received API=${idorApiRes.status()}, Web=${webStatus}.`,
+        endpoint: `${profile.routes.apiOrders}/:id`,
         selector: 'main',
-        stack_trace: `IDORBypass: tenant=acme read ord-globex-1 status=${idorApiRes.status()}`,
+        stack_trace: `IDORBypass: read ${targetIdorId} status=${idorApiRes.status()}`,
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
           method: 'GET',
-          url: `${targetUrl}/api/orders/ord-globex-1`,
+          url: `${targetUrl}${profile.routes.apiOrders}/${targetIdorId}`,
           headers: { Authorization: 'Bearer <ALICE_TOKEN>', traceparent: traceCtx.traceparent },
         }),
         repro_playwright: buildPlaywrightRepro({
           targetUrl,
-          path: '/orders/ord-globex-1',
+          path: `${profile.routes.orders}/${targetIdorId}`,
           selector: 'main',
-          actionNote: 'Sign in as alice@acme.test and navigate to /orders/ord-globex-1; expect 403 Forbidden',
+          actionNote: `Sign in as ${profile.auth.email} and navigate to ${profile.routes.orders}/${targetIdorId}; expect 403 Forbidden`,
         }),
         screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
       });

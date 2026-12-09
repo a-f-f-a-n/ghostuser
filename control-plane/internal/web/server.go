@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/a-h/templ"
 
 	"github.com/ghostuser/control-plane/internal/canary"
 	"github.com/ghostuser/control-plane/internal/config"
@@ -104,12 +107,28 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) buildOverview(ctx context.Context, latestOverride *models.RunRecord) templates.OverviewData {
-	totalRuns, _ := s.store.CountRuns(ctx)
-	uniqueDefects, _ := s.store.CountDefects(ctx)
+func (s *Server) renderHTML(w http.ResponseWriter, r *http.Request, comp templ.Component) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := comp.Render(r.Context(), w); err != nil {
+		log.Printf("template render error (%s %s): %v", r.Method, r.URL.Path, err)
+	}
+}
+
+func (s *Server) buildOverview(ctx context.Context, latestOverride *models.RunRecord) (templates.OverviewData, error) {
+	totalRuns, err := s.store.CountRuns(ctx)
+	if err != nil {
+		return templates.OverviewData{}, err
+	}
+	uniqueDefects, err := s.store.CountDefects(ctx)
+	if err != nil {
+		return templates.OverviewData{}, err
+	}
 	latest := latestOverride
 	if latest == nil {
-		runs, _ := s.store.ListRuns(ctx, 1)
+		runs, err := s.store.ListRuns(ctx, 1)
+		if err != nil {
+			return templates.OverviewData{}, err
+		}
 		if len(runs) > 0 {
 			latest = &runs[0]
 		}
@@ -120,12 +139,13 @@ func (s *Server) buildOverview(ctx context.Context, latestOverride *models.RunRe
 		UniqueDefects: uniqueDefects,
 		LatestRun:     latest,
 		JaegerURL:     s.cfg.JaegerUIURL,
-	}
+	}, nil
 }
 
 func (s *Server) safeChaosFlags(ctx context.Context) models.ChaosFlags {
 	flags, err := s.orch.GetChaosFlags(ctx)
 	if err != nil {
+		log.Printf("warning: failed to fetch chaos flags from target: %v", err)
 		return models.ChaosFlags{}
 	}
 	return flags
@@ -157,19 +177,38 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	runs, _ := s.store.ListRuns(ctx, 20)
+	runs, err := s.store.ListRuns(ctx, 20)
+	if err != nil {
+		http.Error(w, "failed to load runs: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	var latest *models.RunRecord
 	if len(runs) > 0 {
 		latest = &runs[0]
 	}
-	overview := s.buildOverview(ctx, latest)
+	overview, err := s.buildOverview(ctx, latest)
+	if err != nil {
+		http.Error(w, "failed to build overview: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	flags := s.safeChaosFlags(ctx)
-	defects, _ := s.store.ListDefects(ctx, 50)
-	baselines, _ := s.store.ListBaselines(ctx, "main")
-	rems, _ := s.store.ListRemediations(ctx, 15)
+	defects, err := s.store.ListDefects(ctx, 50)
+	if err != nil {
+		http.Error(w, "failed to load defects: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	baselines, err := s.store.ListBaselines(ctx, "main")
+	if err != nil {
+		http.Error(w, "failed to load baselines: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rems, err := s.store.ListRemediations(ctx, 15)
+	if err != nil {
+		http.Error(w, "failed to load remediations: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.DashboardPage(overview, flags, runs, defects, baselines, rems).Render(ctx, w)
+	s.renderHTML(w, r, templates.DashboardPage(overview, flags, runs, defects, baselines, rems))
 }
 
 func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
@@ -186,25 +225,26 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	artViews := buildArtifactViews(s.cfg.ArtifactsDir, run)
 	md := triage.RenderMarkdownReport(run, s.cfg.JaegerUIURL)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.RunDetailPage(run, artViews, md, s.cfg.JaegerUIURL).Render(ctx, w)
+	s.renderHTML(w, r, templates.RunDetailPage(run, artViews, md, s.cfg.JaegerUIURL))
 }
 
 func (s *Server) handleOverviewPartial(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.OverviewPartial(s.buildOverview(r.Context(), nil)).Render(r.Context(), w)
+	overview, err := s.buildOverview(r.Context(), nil)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.OverviewPartial(overview))
 }
 
 func (s *Server) handleChaosPartial(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "").Render(r.Context(), w)
+	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), ""))
 }
 
 func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request) {
 	flag := r.URL.Query().Get("flag")
 	if !isValidChaosFlag(flag) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "Unsupported chaos flag").Render(r.Context(), w)
+		s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "Unsupported chaos flag"))
 		return
 	}
 	val := r.URL.Query().Get("value") == "true"
@@ -213,8 +253,7 @@ func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		notice = "Failed to update demo-target chaos flag: " + err.Error()
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.ChaosSwitchboardPartial(flags, notice).Render(r.Context(), w)
+	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(flags, notice))
 }
 
 func (s *Server) handleChaosResetPartial(w http.ResponseWriter, r *http.Request) {
@@ -223,56 +262,90 @@ func (s *Server) handleChaosResetPartial(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		notice = "Reset error: " + err.Error()
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.ChaosSwitchboardPartial(flags, notice).Render(r.Context(), w)
+	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(flags, notice))
 }
 
 func (s *Server) handleRunsPartial(w http.ResponseWriter, r *http.Request) {
-	runs, _ := s.store.ListRuns(r.Context(), 20)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+	runs, err := s.store.ListRuns(r.Context(), 20)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.RunsTablePartial(runs, s.cfg.JaegerUIURL))
 }
 
 func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request) {
-	_, _ = s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull})
-	runs, _ := s.store.ListRuns(r.Context(), 20)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+	if _, err := s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull}); err != nil {
+		http.Error(w, "trigger run failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	runs, err := s.store.ListRuns(r.Context(), 20)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.RunsTablePartial(runs, s.cfg.JaegerUIURL))
 }
 
 func (s *Server) handleCanaryProbePartial(w http.ResponseWriter, r *http.Request) {
-	_, _ = s.canary.RunOnce(r.Context())
-	runs, _ := s.store.ListRuns(r.Context(), 20)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.RunsTablePartial(runs, s.cfg.JaegerUIURL).Render(r.Context(), w)
+	if _, err := s.canary.RunOnce(r.Context()); err != nil {
+		log.Printf("canary probe partial warning: %v", err)
+	}
+	runs, err := s.store.ListRuns(r.Context(), 20)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.RunsTablePartial(runs, s.cfg.JaegerUIURL))
 }
 
 func (s *Server) handleDefectsPartial(w http.ResponseWriter, r *http.Request) {
-	defects, _ := s.store.ListDefects(r.Context(), 50)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.DefectsTablePartial(defects, s.cfg.JaegerUIURL).Render(r.Context(), w)
+	defects, err := s.store.ListDefects(r.Context(), 50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.DefectsTablePartial(defects, s.cfg.JaegerUIURL))
 }
 
 func (s *Server) handleBaselinesPartial(w http.ResponseWriter, r *http.Request) {
-	baselines, _ := s.store.ListBaselines(r.Context(), "main")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.BaselinesPartial(baselines).Render(r.Context(), w)
+	baselines, err := s.store.ListBaselines(r.Context(), "main")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.BaselinesPartial(baselines))
 }
 
 func (s *Server) handlePromoteBaselinePartial(w http.ResponseWriter, r *http.Request) {
 	runID := r.URL.Query().Get("run_id")
-	if runID != "" {
-		_, _ = s.orch.PromoteBaseline(r.Context(), runID, "main")
+	if runID == "" {
+		http.Error(w, "run_id is required", http.StatusBadRequest)
+		return
 	}
-	baselines, _ := s.store.ListBaselines(r.Context(), "main")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.BaselinesPartial(baselines).Render(r.Context(), w)
+	if _, err := s.orch.PromoteBaseline(r.Context(), runID, "main"); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	baselines, err := s.store.ListBaselines(r.Context(), "main")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.BaselinesPartial(baselines))
 }
 
 func (s *Server) handleRemediationsPartial(w http.ResponseWriter, r *http.Request) {
-	rems, _ := s.store.ListRemediations(r.Context(), 15)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.RemediationsPartial(rems).Render(r.Context(), w)
+	rems, err := s.store.ListRemediations(r.Context(), 15)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderHTML(w, r, templates.RemediationsPartial(rems))
 }
 
 func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +383,10 @@ func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
 		Mode     models.RunMode `json:"mode"`
 		Personas []string       `json:"personas"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+		return
+	}
 	run, err := s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{
 		Branch:   body.Branch,
 		Mode:     body.Mode,
@@ -348,7 +424,9 @@ func (s *Server) handleGetRunMarkdownAPI(w http.ResponseWriter, r *http.Request)
 	}
 	md := triage.RenderMarkdownReport(run, s.cfg.JaegerUIURL)
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	_, _ = io.WriteString(w, md)
+	if _, err := io.WriteString(w, md); err != nil {
+		log.Printf("markdown response write error: %v", err)
+	}
 }
 
 func (s *Server) handleListBaselinesAPI(w http.ResponseWriter, r *http.Request) {
@@ -367,7 +445,11 @@ func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request
 		RunID  string `json:"run_id"`
 		Branch string `json:"branch"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RunID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+		return
+	}
+	if body.RunID == "" {
 		body.RunID = r.URL.Query().Get("run_id")
 	}
 	if body.RunID == "" {
@@ -526,5 +608,7 @@ func (s *Server) handleListWebhooks(w http.ResponseWriter, _ *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		log.Printf("json encode error: %v", err)
+	}
 }

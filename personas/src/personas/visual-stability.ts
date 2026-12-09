@@ -22,7 +22,7 @@ export async function runVisualStabilityPersona(opts: {
     viewport: { width: 1440, height: 900 },
   });
 
-  const { page, targetUrl, traceCtx, steps, defects, artifacts } = bundle;
+  const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;
   let maxVitals: WebVitals = { lcp_ms: 0, cls: 0, inp_ms: 0 };
   let totalBrokenImages = 0;
 
@@ -37,11 +37,11 @@ export async function runVisualStabilityPersona(opts: {
     for (const vp of viewports) {
       const tStep = Date.now();
       await page.setViewportSize({ width: vp.width, height: vp.height });
-      await page.goto(`${targetUrl}/dashboard`, { waitUntil: 'load' });
+      await page.goto(`${targetUrl}${profile.routes.dashboard}`, { waitUntil: 'load' });
       // Allow delayed layout-shift banners or async promises to settle
       await page.waitForTimeout(350);
       // Trigger a real interaction so INP observer can measure response latency
-      await page.locator('a[href="/orders"]').first().focus();
+      await page.locator(`a[href="${profile.routes.orders}"]`).first().focus();
 
       const vitals = await collectWebVitals(page);
       maxVitals = {

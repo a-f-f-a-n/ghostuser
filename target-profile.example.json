@@ -1,0 +1,28 @@
+{
+  "routes": {
+    "login": "/login",
+    "dashboard": "/dashboard",
+    "orders": "/orders",
+    "transfers": "/transfers",
+    "profile": "/profile",
+    "apiLogin": "/api/auth/login",
+    "apiOrders": "/api/orders",
+    "apiTransfers": "/api/transfers",
+    "openapi": "/openapi.json"
+  },
+  "auth": {
+    "email": "alice@acme.test",
+    "password": "Password123!"
+  },
+  "idor": {
+    "crossTenantOrderId": "ord-globex-1",
+    "ownOrderId": "ord-acme-1"
+  },
+  "selectors": {
+    "loginEmail": "#email",
+    "loginPassword": "#password",
+    "loginSubmit": "#login-submit",
+    "transferSubmit": "#transfer-submit",
+    "searchEcho": "#search-echo"
+  }
+}
