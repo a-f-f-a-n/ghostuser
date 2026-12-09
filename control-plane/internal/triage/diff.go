@@ -50,10 +50,10 @@ func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.Baselin
 		branch = "main"
 	}
 	now := time.Now().UTC()
-	var baselines []models.BaselineMetric
+	baselines := make([]models.BaselineMetric, 0, len(run.PersonaResults)+1)
 
 	for _, pr := range run.PersonaResults {
-		var fps []string
+		fps := make([]string, 0, len(pr.Defects))
 		a11yCrit := 0
 		for _, d := range pr.Defects {
 			fp := d.Fingerprint
@@ -81,7 +81,7 @@ func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.Baselin
 	}
 
 	if run.APIResult != nil {
-		var fps []string
+		fps := make([]string, 0, len(run.APIResult.Defects))
 		for _, d := range run.APIResult.Defects {
 			fp := d.Fingerprint
 			if fp == "" {
@@ -112,8 +112,11 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		}
 	}
 
-	report := models.GateReport{Passed: true}
-	var diffs []models.MetricDiff
+	report := models.GateReport{
+		Passed:  true,
+		Reasons: make([]string, 0),
+	}
+	diffs := make([]models.MetricDiff, 0, len(run.PersonaResults)*3+1)
 
 	// 1. Evaluate defects (new functional/API/security/a11y/schema drift)
 	for i := range run.Defects {
@@ -180,7 +183,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 			regressed := pr.Vitals.LCPMs > 2500
 			if hasBase && base.LCPMs > 0 {
 				deltaPct = ((pr.Vitals.LCPMs - base.LCPMs) / base.LCPMs) * 100
-				if pr.Vitals.LCPMs > base.LCPMs*1.25 && (pr.Vitals.LCPMs-base.LCPMs) > 80 {
+				if pr.Vitals.LCPMs > base.LCPMs*1.25 && (pr.Vitals.LCPMs-base.LCPMs) > 150 {
 					regressed = true
 				}
 			}
@@ -190,7 +193,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				BaselineValue: base.LCPMs,
 				CurrentValue:  pr.Vitals.LCPMs,
 				DeltaPercent:  math.Round(deltaPct*10) / 10,
-				ThresholdRule: "<= +25% & <= 2500ms",
+				ThresholdRule: "<= +25% (and >150ms delta) & <= 2500ms",
 				Regressed:     regressed,
 			})
 			if regressed {

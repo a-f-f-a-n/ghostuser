@@ -215,6 +215,52 @@ export async function runSubwayTunnelPersona(opts: {
         }),
         screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
       });
+    } else if (deducted !== 1000) {
+      const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
+        selector: '#transfer-status',
+        title: `Transfer failed to settle under mobile packet loss (deducted ${deducted}c)`,
+        traceId: traceCtx.traceId,
+      });
+      steps.push({
+        persona: 'subway-tunnel',
+        step_name: 'double_click_idempotent_transfer',
+        status: 'failed',
+        duration_ms: Date.now() - t1,
+        endpoint: '/api/transfers',
+        selector: '#transfer-submit',
+        trace_id: traceCtx.traceId,
+        traceparent: traceCtx.traceparent,
+        detail: `Expected single 1000c deduction, observed ${deducted}c (status=${statusText})`,
+      });
+      defects.push({
+        persona: 'subway-tunnel',
+        category: 'reliability',
+        severity: 'high',
+        title: 'Transfer did not complete cleanly under 15% mobile packet loss',
+        description: `Double-clicked 1000c transfer resulted in net deduction of ${deducted} cents (${beforeBalance} -> ${afterData.balance_cents}).`,
+        endpoint: '/api/transfers',
+        selector: '#transfer-submit',
+        stack_trace: `TransferUnsettled: deducted=${deducted}c expected=1000c`,
+        trace_id: traceCtx.traceId,
+        traceparent: traceCtx.traceparent,
+        repro_curl: buildCurlRepro({
+          method: 'POST',
+          url: `${targetUrl}/api/transfers`,
+          headers: {
+            Authorization: 'Bearer <TOKEN>',
+            'Idempotency-Key': 'repro-subway-001',
+            traceparent: traceCtx.traceparent,
+          },
+          body: { recipient: 'Metro Clearing Ltd', amount_cents: 1000, currency: 'CAD' },
+        }),
+        repro_playwright: buildPlaywrightRepro({
+          targetUrl,
+          path: '/transfers',
+          selector: '#transfer-submit',
+          actionNote: 'Submit transfer under 15% packet loss and verify retry settles for 1000 cents',
+        }),
+        screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
+      });
     } else {
       steps.push({
         persona: 'subway-tunnel',

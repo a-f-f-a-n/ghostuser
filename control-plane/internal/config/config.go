@@ -18,9 +18,10 @@ type Config struct {
 	CanaryEnabled           bool
 	CanaryInterval          time.Duration
 	CanaryFailureThreshold  int
-	WebhookURL              string
-	WebhookSecret           string
-	ControlPlaneURL         string
+	WebhookURL             string
+	WebhookSecret          string
+	ControlPlaneURL        string
+	ArtifactsRetentionRuns int
 }
 
 func Load() Config {
@@ -31,6 +32,10 @@ func Load() Config {
 	threshold, err := strconv.Atoi(getEnv("CANARY_FAILURE_THRESHOLD", "3"))
 	if err != nil || threshold <= 0 {
 		threshold = 3
+	}
+	retention, err := strconv.Atoi(getEnv("ARTIFACTS_RETENTION_RUNS", "50"))
+	if err != nil || retention <= 0 {
+		retention = 50
 	}
 	return Config{
 		ListenAddr:             getEnv("LISTEN_ADDR", ":8080"),
@@ -47,6 +52,7 @@ func Load() Config {
 		WebhookURL:             os.Getenv("WEBHOOK_URL"),
 		WebhookSecret:          getEnv("WEBHOOK_SECRET", "ghostuser-sre-webhook-secret-2026"),
 		ControlPlaneURL:        getEnv("CONTROL_PLANE_URL", "http://control-plane:8080"),
+		ArtifactsRetentionRuns: retention,
 	}
 }
 

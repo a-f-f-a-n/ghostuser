@@ -71,9 +71,14 @@ else
   if [ -n "${ROLLBACK_IMAGE}" ]; then
     ACTION="container_rollback:${ROLLBACK_IMAGE}"
     echo "[auto_remediate] Rolling back ${TARGET_CONTAINER} to ${ROLLBACK_IMAGE}..."
+    NET_NAME="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "${TARGET_CONTAINER}" 2>/dev/null || true)"
     docker stop "${TARGET_CONTAINER}" || true
     docker rm "${TARGET_CONTAINER}" || true
-    docker run -d --name "${TARGET_CONTAINER}" --restart unless-stopped "${ROLLBACK_IMAGE}"
+    RUN_ARGS=(-d --name "${TARGET_CONTAINER}" --restart unless-stopped -p 3000:3000)
+    if [ -n "${NET_NAME}" ]; then
+      RUN_ARGS+=(--network "${NET_NAME}" --network-alias demo-target)
+    fi
+    docker run "${RUN_ARGS[@]}" "${ROLLBACK_IMAGE}"
   else
     echo "[auto_remediate] Restarting container ${TARGET_CONTAINER}..."
     docker restart "${TARGET_CONTAINER}"
@@ -104,9 +109,11 @@ else
     OUTCOME="escalated"
   fi
 
+  REM_PAYLOAD="$("${PYTHON_BIN}" -c 'import json, sys; print(json.dumps({"trigger": sys.argv[1], "action": sys.argv[2], "outcome": sys.argv[3], "detail": sys.argv[4], "trace_id": sys.argv[5]}))' \
+    "canary_consecutive_failures_${CONSECUTIVE}" "${ACTION}" "${OUTCOME}" "Diagnostics=${BUNDLE_DIR}" "${TRACE_ID}")"
   curl -fsS -X POST "${CONTROL_PLANE_URL}/api/v1/remediations" \
     -H "Content-Type: application/json" \
-    -d "{\"trigger\":\"canary_consecutive_failures_${CONSECUTIVE}\",\"action\":\"${ACTION}\",\"outcome\":\"${OUTCOME}\",\"detail\":\"Diagnostics=${BUNDLE_DIR}\",\"trace_id\":\"${TRACE_ID}\"}" >/dev/null || true
+    -d "${REM_PAYLOAD}" >/dev/null || true
 
   if [ "${RECOVERY_OK}" = "true" ]; then
     "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \

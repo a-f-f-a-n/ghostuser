@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import json
 import os
+import signal
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -53,7 +55,12 @@ async def execute_api_suite(
     )
 
 
+MAX_BODY_BYTES = 1024 * 1024
+
+
 def _serve(port: int) -> None:
+    run_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -76,21 +83,45 @@ def _serve(port: int) -> None:
             if self.path != "/run":
                 self._send_json(404, {"error": "not_found"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "bad_request", "message": "Invalid Content-Length header"})
+                return
+            if length < 0 or length > MAX_BODY_BYTES:
+                self._send_json(413, {"error": "payload_too_large", "message": "Request body exceeds 1 MiB limit"})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("Expected JSON object")
+            except Exception as exc:
+                self._send_json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            try:
                 target_url = body.get("target_url") or os.environ.get("TARGET_URL", "http://demo-target:3000")
                 run_id = body.get("run_id") or f"api-{int(time.time())}"
                 tp = body.get("traceparent") or self.headers.get("traceparent")
-                result = asyncio.run(execute_api_suite(target_url, run_id, tp))
+                with run_lock:
+                    result = asyncio.run(execute_api_suite(target_url, run_id, tp))
                 self._send_json(200, result.model_dump())
             except Exception as exc:
                 self._send_json(500, {"error": "api_suite_error", "message": str(exc)})
 
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
     print(f"ghostuser-api HTTP daemon listening on http://0.0.0.0:{port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 def main() -> None:

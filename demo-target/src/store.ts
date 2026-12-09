@@ -138,15 +138,13 @@ export function listOrdersForTenant(
 ): { items: Order[]; total: number; limit: number; offset: number } {
   const limit = opts.limit ?? 20;
   const offset = opts.offset ?? 0;
-  let all = Array.from(orders.values()).filter((o) => o.tenant_id === tenantId);
-  if (opts.status) {
-    all = all.filter((o) => o.status === opts.status);
-  }
-  if (opts.q) {
-    const q = opts.q.toLowerCase();
-    all = all.filter(
-      (o) => o.title.toLowerCase().includes(q) || o.notes.toLowerCase().includes(q),
-    );
+  const qLower = opts.q ? opts.q.toLowerCase() : '';
+  const all: Order[] = [];
+  for (const o of orders.values()) {
+    if (o.tenant_id !== tenantId) continue;
+    if (opts.status && o.status !== opts.status) continue;
+    if (qLower && !o.title.toLowerCase().includes(qLower) && !o.notes.toLowerCase().includes(qLower)) continue;
+    all.push(o);
   }
   all.sort((a, b) => a.id.localeCompare(b.id));
   const items = all.slice(offset, offset + limit);

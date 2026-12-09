@@ -5,4 +5,4 @@ COPY pyproject.toml ./
 COPY src ./src
 RUN uv sync --no-dev
 EXPOSE 8092
-CMD ["uv", "run", "--no-dev", "ghostuser-api", "serve", "--port", "8092"]
+CMD [".venv/bin/ghostuser-api", "serve", "--port", "8092"]

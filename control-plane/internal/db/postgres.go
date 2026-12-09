@@ -21,10 +21,18 @@ type PostgresStore struct {
 }
 
 func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse postgres dsn: %w", err)
+	}
+	poolCfg.MaxConns = 15
+	poolCfg.MinConns = 2
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+
 	var pool *pgxpool.Pool
-	var err error
 	for attempt := 0; attempt < 15; attempt++ {
-		pool, err = pgxpool.New(ctx, dsn)
+		pool, err = pgxpool.NewWithConfig(ctx, poolCfg)
 		if err == nil {
 			if pingErr := pool.Ping(ctx); pingErr == nil {
 				break
@@ -112,7 +120,7 @@ func (p *PostgresStore) ListRuns(ctx context.Context, limit int) ([]models.RunRe
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.RunRecord
+	out := make([]models.RunRecord, 0, limit)
 	for rows.Next() {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
@@ -127,8 +135,18 @@ func (p *PostgresStore) ListRuns(ctx context.Context, limit int) ([]models.RunRe
 	return out, rows.Err()
 }
 
+func (p *PostgresStore) CountRuns(ctx context.Context) (int, error) {
+	var count int
+	err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM runs`).Scan(&count)
+	return count, err
+}
+
 func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding) (models.DefectFinding, error) {
 	now := time.Now().UTC()
+	inc := d.Occurrences
+	if inc <= 0 {
+		inc = 1
+	}
 	var out models.DefectFinding
 	err := p.pool.QueryRow(ctx, `
 		INSERT INTO defects (
@@ -136,16 +154,21 @@ func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding
 			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
 			screenshot_path, trace_zip_path, har_path, console_log_path,
 			occurrences, first_seen_at, last_seen_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,1,$19,$19)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20)
 		ON CONFLICT (fingerprint) DO UPDATE SET
 			last_run_id = EXCLUDED.last_run_id,
+			severity = EXCLUDED.severity,
+			title = EXCLUDED.title,
+			description = EXCLUDED.description,
 			trace_id = EXCLUDED.trace_id,
 			traceparent = EXCLUDED.traceparent,
+			repro_curl = CASE WHEN EXCLUDED.repro_curl <> '' THEN EXCLUDED.repro_curl ELSE defects.repro_curl END,
+			repro_playwright = CASE WHEN EXCLUDED.repro_playwright <> '' THEN EXCLUDED.repro_playwright ELSE defects.repro_playwright END,
 			screenshot_path = CASE WHEN EXCLUDED.screenshot_path <> '' THEN EXCLUDED.screenshot_path ELSE defects.screenshot_path END,
 			trace_zip_path = CASE WHEN EXCLUDED.trace_zip_path <> '' THEN EXCLUDED.trace_zip_path ELSE defects.trace_zip_path END,
 			har_path = CASE WHEN EXCLUDED.har_path <> '' THEN EXCLUDED.har_path ELSE defects.har_path END,
 			console_log_path = CASE WHEN EXCLUDED.console_log_path <> '' THEN EXCLUDED.console_log_path ELSE defects.console_log_path END,
-			occurrences = defects.occurrences + 1,
+			occurrences = defects.occurrences + EXCLUDED.occurrences,
 			last_seen_at = EXCLUDED.last_seen_at
 		RETURNING fingerprint, last_run_id, persona, category, severity, title, description,
 			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
@@ -154,7 +177,7 @@ func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding
 	`,
 		d.Fingerprint, d.RunID, d.Persona, d.Category, d.Severity, d.Title, d.Description,
 		d.Endpoint, d.Selector, d.StackTrace, d.TraceID, d.Traceparent, d.ReproCurl, d.ReproPlaywright,
-		d.ScreenshotPath, d.TraceZipPath, d.HarPath, d.ConsoleLogPath, now,
+		d.ScreenshotPath, d.TraceZipPath, d.HarPath, d.ConsoleLogPath, inc, now,
 	).Scan(
 		&out.Fingerprint, &out.RunID, &out.Persona, &out.Category, &out.Severity, &out.Title, &out.Description,
 		&out.Endpoint, &out.Selector, &out.StackTrace, &out.TraceID, &out.Traceparent, &out.ReproCurl, &out.ReproPlaywright,
@@ -181,7 +204,7 @@ func (p *PostgresStore) ListDefects(ctx context.Context, limit int) ([]models.De
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.DefectFinding
+	out := make([]models.DefectFinding, 0, limit)
 	for rows.Next() {
 		var d models.DefectFinding
 		if err := rows.Scan(
@@ -197,8 +220,18 @@ func (p *PostgresStore) ListDefects(ctx context.Context, limit int) ([]models.De
 	return out, rows.Err()
 }
 
+func (p *PostgresStore) CountDefects(ctx context.Context) (int, error) {
+	var count int
+	err := p.pool.QueryRow(ctx, `SELECT COUNT(*) FROM defects`).Scan(&count)
+	return count, err
+}
+
 func (p *PostgresStore) SaveBaseline(ctx context.Context, b models.BaselineMetric) error {
-	fps, err := json.Marshal(b.KnownFingerprints)
+	fpsInput := b.KnownFingerprints
+	if fpsInput == nil {
+		fpsInput = make([]string, 0)
+	}
+	fps, err := json.Marshal(fpsInput)
 	if err != nil {
 		return err
 	}
@@ -241,7 +274,7 @@ func (p *PostgresStore) ListBaselines(ctx context.Context, branch string) ([]mod
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.BaselineMetric
+	out := make([]models.BaselineMetric, 0)
 	for rows.Next() {
 		var b models.BaselineMetric
 		var rawKey string
@@ -258,6 +291,7 @@ func (p *PostgresStore) ListBaselines(ctx context.Context, branch string) ([]mod
 		} else {
 			b.Key = rawKey
 		}
+		b.KnownFingerprints = make([]string, 0)
 		_ = json.Unmarshal(fpsRaw, &b.KnownFingerprints)
 		out = append(out, b)
 	}
@@ -288,7 +322,7 @@ func (p *PostgresStore) ListRemediations(ctx context.Context, limit int) ([]mode
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.RemediationEvent
+	out := make([]models.RemediationEvent, 0, limit)
 	for rows.Next() {
 		var e models.RemediationEvent
 		if err := rows.Scan(&e.ID, &e.Trigger, &e.Action, &e.Outcome, &e.Detail, &e.TraceID, &e.CreatedAt); err != nil {

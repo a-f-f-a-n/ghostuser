@@ -90,6 +90,8 @@ func runServe() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -252,6 +254,9 @@ func runGate(args []string) error {
 	}
 
 	run.Defects = triage.DeduplicateFindings(rawDefects)
+	if run.Defects == nil {
+		run.Defects = make([]models.DefectFinding, 0)
+	}
 	run.P95LatencyMs = triage.ComputeEndpointP95Ms(allSteps)
 	if len(run.Defects) == 0 {
 		run.Status = "passed"

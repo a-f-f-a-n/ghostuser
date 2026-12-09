@@ -31,12 +31,23 @@ func TestMemoryStoreDefectUpsertAndBaselines(t *testing.T) {
 		Persona:        "race-auth",
 		Category:       "security",
 		Severity:       "critical",
-		Title:          "IDOR",
+		Title:          "IDOR Updated",
 		Endpoint:       "/api/orders/:id",
+		Occurrences:    3,
 		ScreenshotPath: "r2/race-auth_failure.png",
 	})
-	if err != nil || d2.Occurrences != 2 || d2.ScreenshotPath != "r2/race-auth_failure.png" {
+	if err != nil || d2.Occurrences != 4 || d2.Title != "IDOR Updated" || d2.ScreenshotPath != "r2/race-auth_failure.png" {
 		t.Fatalf("unexpected second upsert: %+v err=%v", d2, err)
+	}
+
+	if cntDefects, err := st.CountDefects(ctx); err != nil || cntDefects != 1 {
+		t.Fatalf("CountDefects got=%d err=%v", cntDefects, err)
+	}
+
+	_ = st.SaveRun(ctx, models.RunRecord{ID: "r1", Status: "passed"})
+	_ = st.SaveRun(ctx, models.RunRecord{ID: "r2", Status: "failed"})
+	if cntRuns, err := st.CountRuns(ctx); err != nil || cntRuns != 2 {
+		t.Fatalf("CountRuns got=%d err=%v", cntRuns, err)
 	}
 
 	if err := st.SaveBaseline(ctx, models.BaselineMetric{

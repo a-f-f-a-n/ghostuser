@@ -13,7 +13,8 @@ export function metricsMiddleware(req: Request, res: Response, next: NextFunctio
     totalDurationSeconds += durationSec;
     totalObserved += 1;
 
-    const route = req.route?.path ? String(req.route.path) : req.path;
+    const matched = req.route?.path ? `${req.baseUrl || ''}${String(req.route.path)}` : 'unmatched';
+    const route = matched.replace(/"/g, '\\"');
     const key = `${req.method}|${route}|${res.statusCode}`;
     requestCounts.set(key, (requestCounts.get(key) ?? 0) + 1);
     if (res.statusCode >= 500) {

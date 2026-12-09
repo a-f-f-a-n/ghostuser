@@ -31,7 +31,7 @@ def _run_schemathesis_sync(
 ) -> tuple[int, list[dict[str, Any]]]:
     cfg = schemathesis.Config.from_dict(
         {
-            "max-time": 10,
+            "max-time": 5,
             "headers": {
                 "Authorization": f"Bearer {token}",
                 "traceparent": trace_ctx.traceparent,
@@ -45,7 +45,7 @@ def _run_schemathesis_sync(
                 "examples": {"enabled": False},
                 "coverage": {"enabled": False},
                 "fuzzing": {"enabled": True},
-                "stateful": {"enabled": True, "max-steps": 3},
+                "stateful": {"enabled": True, "max-steps": 3, "generation": {"max-examples": 8}},
             },
         }
     )

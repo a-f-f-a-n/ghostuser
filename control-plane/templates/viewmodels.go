@@ -52,7 +52,7 @@ func ChaosItemsFromFlags(f models.ChaosFlags) []ChaosFlagItem {
 		{Key: "idor_bypass", Label: "Cross-Tenant IDOR", Description: "Exposes Globex orders to Acme tenant on API & UI", Active: f.IDORBypass},
 		{Key: "a11y_breaks", Label: "A11y Violations & Focus Trap", Description: "Unlabeled controls, low contrast & keyboard trap", Active: f.A11yBreaks},
 		{Key: "layout_shift_and_broken_assets", Label: "CLS + 404 + Console Errors", Description: "Late banner CLS > 0.15, 404 image, 360px overflow & unhandled rejection", Active: f.LayoutShiftAndBrokenAsset},
-		{Key: "slow_queries", Label: "Slow DB Queries (+700ms)", Description: "Injects 700ms latency regression on orders/transfers", Active: f.SlowQueries},
+		{Key: "slow_queries", Label: "Slow DB Queries (+280ms)", Description: "Injects 280ms per query latency regression on orders/transfers", Active: f.SlowQueries},
 		{Key: "schema_drift", Label: "OpenAPI Schema Drift", Description: "Returns string amount_cents, omits currency & invalid status", Active: f.SchemaDrift},
 		{Key: "intermittent_500", Label: "Intermittent HTTP 500", Description: "Fails every 2nd request on /api/orders & /api/transfers", Active: f.Intermittent500},
 		{Key: "xss_and_csrf_bypass", Label: "Reflected XSS & CSRF Bypass", Description: "Renders unescaped search input & disables CSRF checks", Active: f.XSSAndCSRFBypass},

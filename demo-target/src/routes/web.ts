@@ -6,6 +6,7 @@ import {
   extractSession,
   requireWebAuth,
   requireWebCsrf,
+  revokeSession,
   SESSION_COOKIE_NAME,
 } from '../auth';
 import { getChaosFlags, maybeSlowQuery } from '../chaos';
@@ -15,6 +16,7 @@ import {
   getOrderById,
   listOrdersForTenant,
   listTransfersForTenant,
+  normalizeScheduledAt,
   type UserAccount,
 } from '../store';
 
@@ -320,7 +322,7 @@ export function buildWebRouter(): Router {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const auth = authenticateCredentials(email, password);
     if (!auth) {
-      res.status(401).redirect('/login?error=Invalid+credentials');
+      res.redirect(303, '/login?error=Invalid+credentials');
       return;
     }
     res.cookie(SESSION_COOKIE_NAME, auth.session.token, {
@@ -331,7 +333,10 @@ export function buildWebRouter(): Router {
     res.redirect('/dashboard');
   });
 
-  router.post('/logout', requireWebAuth, requireWebCsrf, (req, res) => {
+  router.post('/logout', requireWebAuth, requireWebCsrf, (req: AuthedRequest, res) => {
+    if (req.session) {
+      revokeSession(req.session.token);
+    }
     res.clearCookie(SESSION_COOKIE_NAME);
     res.redirect('/login');
   });
@@ -443,8 +448,20 @@ export function buildWebRouter(): Router {
     const currency = typeof req.body?.currency === 'string' ? req.body.currency : 'CAD';
     const scheduledAt = typeof req.body?.scheduled_at === 'string' ? req.body.scheduled_at : undefined;
 
-    if (!title || title.length > 200 || !Number.isInteger(amountCents) || amountCents < 1 || notes.length > 2000) {
-      res.status(400).redirect('/orders?error=Invalid+order+parameters');
+    if (
+      !title ||
+      title.length > 200 ||
+      !Number.isSafeInteger(amountCents) ||
+      amountCents < 1 ||
+      amountCents > 100_000_000 ||
+      notes.length > 2000
+    ) {
+      res.redirect(303, '/orders?error=Invalid+order+parameters');
+      return;
+    }
+    const schedNorm = normalizeScheduledAt(scheduledAt);
+    if (!schedNorm.ok) {
+      res.redirect(303, '/orders?error=Invalid+scheduled_at+timestamp');
       return;
     }
     createOrder(req.authUser!.tenantId, {
@@ -570,7 +587,17 @@ export function buildWebRouter(): Router {
               balanceEl.textContent = '$' + (data.balance_after_cents / 100).toFixed(2);
               if (res.status === 201) {
                 var tr = document.createElement('tr');
-                tr.innerHTML = '<td class="mono">' + data.id + '</td><td>' + data.recipient + '</td><td class="mono">$' + (data.amount_cents / 100).toFixed(2) + '</td><td class="mono">' + (data.idempotency_key || 'none') + '</td><td class="mono">$' + (data.balance_after_cents / 100).toFixed(2) + '</td>';
+                function addCell(text, mono) {
+                  var td = document.createElement('td');
+                  if (mono) td.className = 'mono';
+                  td.textContent = text;
+                  tr.appendChild(td);
+                }
+                addCell(String(data.id || ''), true);
+                addCell(String(data.recipient || ''), false);
+                addCell('$' + (data.amount_cents / 100).toFixed(2), true);
+                addCell(String(data.idempotency_key || 'none'), true);
+                addCell('$' + (data.balance_after_cents / 100).toFixed(2), true);
                 tbody.insertBefore(tr, tbody.firstChild);
               }
             } catch (err) {
@@ -604,7 +631,14 @@ export function buildWebRouter(): Router {
     const recipient = typeof req.body?.recipient === 'string' ? req.body.recipient.trim() : '';
     const amountCents = Number(req.body?.amount_cents);
     const memo = typeof req.body?.memo === 'string' ? req.body.memo : '';
-    if (!recipient || !Number.isInteger(amountCents) || amountCents < 1) {
+    if (
+      !recipient ||
+      recipient.length > 120 ||
+      !Number.isSafeInteger(amountCents) ||
+      amountCents < 1 ||
+      amountCents > 10_000_000 ||
+      memo.length > 500
+    ) {
       res.status(400).send('Invalid transfer input');
       return;
     }

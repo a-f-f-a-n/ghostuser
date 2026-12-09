@@ -193,10 +193,13 @@ export async function runRaceAuthPersona(opts: {
     const idorApiRes = await page.request.get(`${targetUrl}/api/orders/ord-globex-1`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
     });
-    const idorPageRes = await page.goto(`${targetUrl}/orders/ord-globex-1`, { waitUntil: 'domcontentloaded' });
-    const webStatus = idorPageRes?.status() ?? 0;
+    const idorWebRes = await page.request.get(`${targetUrl}/orders/ord-globex-1`, {
+      headers: { traceparent: traceCtx.traceparent },
+    });
+    const webStatus = idorWebRes.status();
 
     if (idorApiRes.status() !== 403 || webStatus !== 403) {
+      await page.goto(`${targetUrl}/orders/ord-globex-1`, { waitUntil: 'domcontentloaded' }).catch(() => {});
       const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
         selector: 'main',
         title: `Cross-tenant IDOR leak (API=${idorApiRes.status()}, Web=${webStatus})`,

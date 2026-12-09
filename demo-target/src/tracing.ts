@@ -9,6 +9,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { activeChaosNames } from './chaos';
 
 let initialized = false;
+let tracerProvider: NodeTracerProvider | null = null;
 
 export function initTracing(): void {
   if (initialized) return;
@@ -26,14 +27,23 @@ export function initTracing(): void {
       ? otlpEndpoint
       : `${otlpEndpoint.replace(/\/$/, '')}/v1/traces`;
     const exporter = new OTLPTraceExporter({ url: tracesUrl });
-    const provider = new NodeTracerProvider({
+    tracerProvider = new NodeTracerProvider({
       resource,
       spanProcessors: [new BatchSpanProcessor(exporter)],
     });
-    provider.register();
+    tracerProvider.register();
   } else {
-    const provider = new NodeTracerProvider({ resource });
-    provider.register();
+    tracerProvider = new NodeTracerProvider({ resource });
+    tracerProvider.register();
+  }
+}
+
+export async function shutdownTracing(): Promise<void> {
+  if (!tracerProvider) return;
+  try {
+    await tracerProvider.shutdown();
+  } catch {
+    // Ignore shutdown errors if exporter endpoint is unreachable
   }
 }
 

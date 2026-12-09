@@ -216,4 +216,27 @@ describe('NorthStar Demo Target', () => {
       .send({ version: 1e33 });
     expect(badVersion.status).toBe(400);
   });
+
+  it('revokes session on POST /logout and collapses unknown 404 paths in /metrics', async () => {
+    const { token, csrf, cookie } = await loginAlice();
+
+    const logoutRes = await request(app)
+      .post('/logout')
+      .set('Cookie', cookie)
+      .type('form')
+      .send({ _csrf: csrf });
+    expect(logoutRes.status).toBe(302);
+
+    const afterLogout = await request(app)
+      .get('/api/orders')
+      .set('Cookie', cookie)
+      .set('Authorization', `Bearer ${token}`);
+    expect(afterLogout.status).toBe(401);
+
+    await request(app).get('/does-not-exist-random-probe-12345');
+    const metricsRes = await request(app).get('/metrics');
+    expect(metricsRes.status).toBe(200);
+    expect(metricsRes.text).toContain('route="unmatched"');
+    expect(metricsRes.text).not.toContain('does-not-exist-random-probe-12345');
+  });
 });

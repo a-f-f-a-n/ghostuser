@@ -2,7 +2,7 @@
   {
     "key": "persona:boundary-safety",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
+    "source_run_id": "run-1796850756430",
     "p95_latency_ms": 205,
     "lcp_ms": 72,
     "cls": 0,
@@ -10,77 +10,77 @@
     "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.845733Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.072703Z"
   },
   {
     "key": "persona:keyboard-a11y",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
-    "p95_latency_ms": 1006,
-    "lcp_ms": 43,
+    "source_run_id": "run-1796850756430",
+    "p95_latency_ms": 858,
+    "lcp_ms": 30,
     "cls": 0,
     "inp_ms": 72,
     "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.843307Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.070065Z"
   },
   {
     "key": "persona:race-auth",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
-    "p95_latency_ms": 48,
-    "lcp_ms": 28,
+    "source_run_id": "run-1796850756430",
+    "p95_latency_ms": 13,
+    "lcp_ms": 88,
     "cls": 0,
     "inp_ms": 0,
-    "console_errors": 1,
+    "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.84819Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.075269Z"
   },
   {
     "key": "persona:subway-tunnel",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
-    "p95_latency_ms": 3914,
-    "lcp_ms": 228,
+    "source_run_id": "run-1796850756430",
+    "p95_latency_ms": 3725,
+    "lcp_ms": 240,
     "cls": 0,
     "inp_ms": 0,
     "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.81921Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.066251Z"
   },
   {
     "key": "persona:visual-stability",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
-    "p95_latency_ms": 506,
-    "lcp_ms": 92,
+    "source_run_id": "run-1796850756430",
+    "p95_latency_ms": 478,
+    "lcp_ms": 72,
     "cls": 0,
     "inp_ms": 0,
     "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.850431Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.077916Z"
   },
   {
     "key": "suite:api-fuzzer",
     "branch": "main",
-    "source_run_id": "run-1796848209845",
-    "p95_latency_ms": 50,
+    "source_run_id": "run-1796850756430",
+    "p95_latency_ms": 34,
     "lcp_ms": 0,
     "cls": 0,
     "inp_ms": 0,
     "console_errors": 0,
     "a11y_critical_high": 0,
     "schema_drift_count": 0,
-    "known_fingerprints": null,
-    "updated_at": "2026-12-09T20:30:31.852667Z"
+    "known_fingerprints": [],
+    "updated_at": "2026-12-09T21:13:05.080341Z"
   }
 ]

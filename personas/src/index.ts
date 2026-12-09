@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { executePersonasRun } from './runner';
+import { closeSharedBrowser, executePersonasRun } from './runner';
 import { ALL_PERSONAS, type PersonaName, type RunRequest } from './types';
 
 function parseArg(args: string[], flag: string): string | undefined {
@@ -53,8 +53,21 @@ async function runCli(args: string[]): Promise<void> {
   }
 }
 
+const MAX_BODY_BYTES = 1024 * 1024;
+
 function startHttpServer(port: number): void {
-  const server = http.createServer(async (req, res) => {
+  let runQueue: Promise<void> = Promise.resolve();
+
+  const enqueueRun = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = runQueue.then(fn, fn);
+    runQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const server = http.createServer((req, res) => {
     const url = req.url || '/';
     if (req.method === 'GET' && url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -64,20 +77,46 @@ function startHttpServer(port: number): void {
 
     if (req.method === 'POST' && url === '/run') {
       const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'payload_too_large', message: 'Request body exceeds 1 MiB limit' }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+
       req.on('end', async () => {
+        if (aborted) return;
+        let payload: Partial<RunRequest>;
         try {
           const bodyStr = Buffer.concat(chunks).toString('utf8');
-          const payload = (bodyStr ? JSON.parse(bodyStr) : {}) as Partial<RunRequest>;
+          payload = (bodyStr ? JSON.parse(bodyStr) : {}) as Partial<RunRequest>;
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'bad_request', message: 'Invalid JSON payload' }));
+          return;
+        }
+
+        try {
           const runReq: RunRequest = {
             run_id: payload.run_id || `run-${Date.now()}`,
             target_url: payload.target_url || process.env.TARGET_URL || 'http://demo-target:3000',
             personas: payload.personas,
-            traceparent: payload.traceparent || (typeof req.headers.traceparent === 'string' ? req.headers.traceparent : undefined),
+            traceparent:
+              payload.traceparent ||
+              (typeof req.headers.traceparent === 'string' ? req.headers.traceparent : undefined),
             mode: payload.mode || 'full',
             artifacts_dir: payload.artifacts_dir || process.env.ARTIFACTS_DIR || '/data/artifacts',
           };
-          const result = await executePersonasRun(runReq);
+          const result = await enqueueRun(() => executePersonasRun(runReq, { reuseBrowser: true }));
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
         } catch (err) {
@@ -97,9 +136,24 @@ function startHttpServer(port: number): void {
     res.end(JSON.stringify({ error: 'not_found' }));
   });
 
+  server.headersTimeout = 10_000;
+  server.keepAliveTimeout = 30_000;
+
   server.listen(port, '0.0.0.0', () => {
     console.log(`ghostuser-personas HTTP daemon listening on http://0.0.0.0:${port}`);
   });
+
+  const shutdown = (sig: string): void => {
+    console.log(`ghostuser-personas shutting down on ${sig}`);
+    server.close(async () => {
+      await closeSharedBrowser();
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 async function main(): Promise<void> {

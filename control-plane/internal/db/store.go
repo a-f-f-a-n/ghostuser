@@ -16,9 +16,11 @@ type Store interface {
 	SaveRun(ctx context.Context, run models.RunRecord) error
 	GetRun(ctx context.Context, id string) (models.RunRecord, error)
 	ListRuns(ctx context.Context, limit int) ([]models.RunRecord, error)
+	CountRuns(ctx context.Context) (int, error)
 
 	UpsertDefect(ctx context.Context, defect models.DefectFinding) (models.DefectFinding, error)
 	ListDefects(ctx context.Context, limit int) ([]models.DefectFinding, error)
+	CountDefects(ctx context.Context) (int, error)
 
 	SaveBaseline(ctx context.Context, baseline models.BaselineMetric) error
 	ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error)
@@ -77,16 +79,35 @@ func (m *MemoryStore) ListRuns(_ context.Context, limit int) ([]models.RunRecord
 	return out, nil
 }
 
+func (m *MemoryStore) CountRuns(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.runs), nil
+}
+
 func (m *MemoryStore) UpsertDefect(_ context.Context, defect models.DefectFinding) (models.DefectFinding, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
+	inc := defect.Occurrences
+	if inc <= 0 {
+		inc = 1
+	}
 	if existing, ok := m.defects[defect.Fingerprint]; ok {
-		existing.Occurrences += 1
+		existing.Occurrences += inc
 		existing.LastSeenAt = now
 		existing.RunID = defect.RunID
+		existing.Title = defect.Title
+		existing.Description = defect.Description
+		existing.Severity = defect.Severity
 		existing.TraceID = defect.TraceID
 		existing.Traceparent = defect.Traceparent
+		if defect.ReproCurl != "" {
+			existing.ReproCurl = defect.ReproCurl
+		}
+		if defect.ReproPlaywright != "" {
+			existing.ReproPlaywright = defect.ReproPlaywright
+		}
 		if defect.ScreenshotPath != "" {
 			existing.ScreenshotPath = defect.ScreenshotPath
 		}
@@ -102,9 +123,7 @@ func (m *MemoryStore) UpsertDefect(_ context.Context, defect models.DefectFindin
 		m.defects[defect.Fingerprint] = existing
 		return existing, nil
 	}
-	if defect.Occurrences <= 0 {
-		defect.Occurrences = 1
-	}
+	defect.Occurrences = inc
 	if defect.FirstSeenAt.IsZero() {
 		defect.FirstSeenAt = now
 	}
@@ -129,6 +148,12 @@ func (m *MemoryStore) ListDefects(_ context.Context, limit int) ([]models.Defect
 	return out, nil
 }
 
+func (m *MemoryStore) CountDefects(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.defects), nil
+}
+
 func (m *MemoryStore) SaveBaseline(_ context.Context, baseline models.BaselineMetric) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -142,7 +167,7 @@ func (m *MemoryStore) SaveBaseline(_ context.Context, baseline models.BaselineMe
 func (m *MemoryStore) ListBaselines(_ context.Context, branch string) ([]models.BaselineMetric, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var out []models.BaselineMetric
+	out := make([]models.BaselineMetric, 0, len(m.baselines))
 	for _, b := range m.baselines {
 		if branch == "" || b.Branch == branch {
 			out = append(out, b)
@@ -167,10 +192,13 @@ func (m *MemoryStore) SaveRemediation(_ context.Context, event models.Remediatio
 func (m *MemoryStore) ListRemediations(_ context.Context, limit int) ([]models.RemediationEvent, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if limit > 0 && len(m.remediations) > limit {
-		return append([]models.RemediationEvent(nil), m.remediations[:limit]...), nil
+	if len(m.remediations) == 0 {
+		return make([]models.RemediationEvent, 0), nil
 	}
-	return append([]models.RemediationEvent(nil), m.remediations...), nil
+	if limit > 0 && len(m.remediations) > limit {
+		return append(make([]models.RemediationEvent, 0, limit), m.remediations[:limit]...), nil
+	}
+	return append(make([]models.RemediationEvent, 0, len(m.remediations)), m.remediations...), nil
 }
 
 func (m *MemoryStore) Close() {}

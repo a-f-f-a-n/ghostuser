@@ -19,6 +19,8 @@ export interface AuthedRequest extends Request {
 const sessions = new Map<string, SessionRecord>();
 const rateLimitBuckets = new Map<string, number[]>();
 
+const MAX_TRACKED_ENTRIES = 2000;
+
 export const SESSION_COOKIE_NAME = 'ns_session';
 
 export function clearSessionsAndRateLimits(): void {
@@ -30,14 +32,35 @@ export function clearRateLimitBuckets(): void {
   rateLimitBuckets.clear();
 }
 
+export function revokeSession(token: string): void {
+  if (token) {
+    sessions.delete(token);
+  }
+}
+
+function pruneSessions(now: number): void {
+  for (const [tok, sess] of sessions) {
+    if (sess.expiresAt <= now) {
+      sessions.delete(tok);
+    }
+  }
+  while (sessions.size >= MAX_TRACKED_ENTRIES) {
+    const oldestKey = sessions.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessions.delete(oldestKey);
+  }
+}
+
 export function createSessionForUser(user: UserAccount): SessionRecord {
+  const now = Date.now();
+  pruneSessions(now);
   const token = `ns_${crypto.randomBytes(18).toString('hex')}`;
   const csrfToken = crypto.randomBytes(16).toString('hex');
   const session: SessionRecord = {
     token,
     userId: user.id,
     csrfToken,
-    expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+    expiresAt: now + 24 * 60 * 60 * 1000,
   };
   sessions.set(token, session);
   return session;
@@ -142,6 +165,21 @@ export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: Nex
   const windowMs = 10_000;
 
   const now = Date.now();
+  if (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
+    for (const [k, tsList] of rateLimitBuckets) {
+      const fresh = tsList.filter((ts) => now - ts < windowMs);
+      if (fresh.length === 0) {
+        rateLimitBuckets.delete(k);
+      } else {
+        rateLimitBuckets.set(k, fresh);
+      }
+    }
+    while (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
+      const oldestKey = rateLimitBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateLimitBuckets.delete(oldestKey);
+    }
+  }
   const timestamps = (rateLimitBuckets.get(bucketKey) ?? []).filter((ts) => now - ts < windowMs);
   if (timestamps.length >= maxRequests) {
     res.setHeader('Retry-After', '10');

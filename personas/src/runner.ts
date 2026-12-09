@@ -44,14 +44,51 @@ async function launchBrowser(): Promise<Browser> {
   }
 }
 
-export async function executePersonasRun(req: RunRequest): Promise<RunResponse> {
+let sharedBrowser: Browser | null = null;
+let sharedBrowserLaunching: Promise<Browser> | null = null;
+
+async function getOrLaunchSharedBrowser(): Promise<Browser> {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (!sharedBrowserLaunching) {
+    sharedBrowserLaunching = launchBrowser()
+      .then((browser) => {
+        sharedBrowser = browser;
+        browser.on('disconnected', () => {
+          if (sharedBrowser === browser) {
+            sharedBrowser = null;
+          }
+        });
+        return browser;
+      })
+      .finally(() => {
+        sharedBrowserLaunching = null;
+      });
+  }
+  return sharedBrowserLaunching;
+}
+
+export async function closeSharedBrowser(): Promise<void> {
+  if (sharedBrowser) {
+    const b = sharedBrowser;
+    sharedBrowser = null;
+    await b.close().catch(() => {});
+  }
+}
+
+export async function executePersonasRun(
+  req: RunRequest,
+  opts: { reuseBrowser?: boolean } = {},
+): Promise<RunResponse> {
   const startMs = Date.now();
   const rootTrace = parseOrCreateTraceContext(req.traceparent);
   const artifactsDir = req.artifacts_dir || process.env.ARTIFACTS_DIR || '/data/artifacts';
   const requested: PersonaName[] =
     req.personas && req.personas.length > 0 ? req.personas : [...ALL_PERSONAS];
 
-  const browser = await launchBrowser();
+  const ownBrowser = !opts.reuseBrowser;
+  const browser = ownBrowser ? await launchBrowser() : await getOrLaunchSharedBrowser();
   const results: PersonaRunResult[] = [];
 
   try {
@@ -122,7 +159,9 @@ export async function executePersonasRun(req: RunRequest): Promise<RunResponse> 
       });
     }
   } finally {
-    await browser.close();
+    if (ownBrowser) {
+      await browser.close();
+    }
   }
 
   const anyFailed = results.some((r) => r.status === 'failed');

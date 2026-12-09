@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,21 +25,28 @@ import (
 )
 
 type Orchestrator struct {
-	cfg     config.Config
-	store   db.Store
-	metrics *telemetry.Metrics
-	broker  *sse.Broker
-	client  *http.Client
-	runMu   sync.Mutex
+	cfg           config.Config
+	store         db.Store
+	metrics       *telemetry.Metrics
+	broker        *sse.Broker
+	runnerClient  *http.Client
+	controlClient *http.Client
+	runMu         sync.Mutex
 }
 
 func New(cfg config.Config, store db.Store, metrics *telemetry.Metrics, broker *sse.Broker) *Orchestrator {
+	transport := &http.Transport{
+		MaxIdleConns:        50,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     60 * time.Second,
+	}
 	return &Orchestrator{
-		cfg:     cfg,
-		store:   store,
-		metrics: metrics,
-		broker:  broker,
-		client:  &http.Client{Timeout: 120 * time.Second},
+		cfg:           cfg,
+		store:         store,
+		metrics:       metrics,
+		broker:        broker,
+		runnerClient:  &http.Client{Timeout: 120 * time.Second, Transport: transport},
+		controlClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
 	}
 }
 
@@ -59,7 +69,7 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 
 	// Reset target test balances/orders cleanly before probe while keeping chaos flags intact
 	resetReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil)
-	if rResp, rErr := o.client.Do(resetReq); rErr == nil {
+	if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
 		rResp.Body.Close()
 	}
 
@@ -175,6 +185,9 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	}
 
 	deduped := triage.DeduplicateFindings(rawDefects)
+	if deduped == nil {
+		deduped = make([]models.DefectFinding, 0)
+	}
 	run.Defects = deduped
 	run.P95LatencyMs = triage.ComputeEndpointP95Ms(allSteps)
 	run.DurationMs = time.Since(start).Milliseconds()
@@ -202,6 +215,7 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	if err := o.store.SaveRun(spanCtx, run); err != nil {
 		return run, err
 	}
+	o.PruneOldArtifacts(spanCtx)
 
 	if o.metrics != nil {
 		o.metrics.RecordRun(run)
@@ -216,6 +230,55 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	}
 
 	return run, nil
+}
+
+func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
+	if o.cfg.ArtifactsDir == "" || o.cfg.ArtifactsRetentionRuns <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(o.cfg.ArtifactsDir)
+	if err != nil {
+		return
+	}
+	pinned := make(map[string]bool)
+	if baselines, err := o.store.ListBaselines(ctx, ""); err == nil {
+		for _, b := range baselines {
+			if b.SourceRunID != "" {
+				pinned[b.SourceRunID] = true
+			}
+		}
+	}
+
+	type runDir struct {
+		name    string
+		modTime time.Time
+	}
+	dirs := make([]runDir, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "run-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		dirs = append(dirs, runDir{name: entry.Name(), modTime: info.ModTime()})
+	}
+	if len(dirs) <= o.cfg.ArtifactsRetentionRuns {
+		return
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if dirs[i].modTime.Equal(dirs[j].modTime) {
+			return dirs[i].name > dirs[j].name
+		}
+		return dirs[i].modTime.After(dirs[j].modTime)
+	})
+	for i := o.cfg.ArtifactsRetentionRuns; i < len(dirs); i++ {
+		if pinned[dirs[i].name] {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(o.cfg.ArtifactsDir, dirs[i].name))
+	}
 }
 
 func (o *Orchestrator) PromoteBaseline(ctx context.Context, runID, branch string) ([]models.BaselineMetric, error) {
@@ -285,12 +348,12 @@ func (o *Orchestrator) postJSON(ctx context.Context, endpoint, traceparent strin
 	if traceparent != "" {
 		req.Header.Set("traceparent", traceparent)
 	}
-	resp, err := o.client.Do(req)
+	resp, err := o.runnerClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return err
 	}
@@ -306,7 +369,7 @@ func (o *Orchestrator) GetChaosFlags(ctx context.Context) (models.ChaosFlags, er
 	if err != nil {
 		return flags, err
 	}
-	resp, err := o.client.Do(req)
+	resp, err := o.controlClient.Do(req)
 	if err != nil {
 		return flags, err
 	}
@@ -329,11 +392,14 @@ func (o *Orchestrator) SetChaosFlags(ctx context.Context, patch map[string]bool)
 		return flags, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := o.client.Do(req)
+	resp, err := o.controlClient.Do(req)
 	if err != nil {
 		return flags, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return flags, fmt.Errorf("target PUT /api/chaos/flags HTTP %d", resp.StatusCode)
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&flags); err != nil {
 		return flags, err
 	}
@@ -349,15 +415,20 @@ func (o *Orchestrator) ResetChaosFlags(ctx context.Context) (models.ChaosFlags, 
 	if err != nil {
 		return flags, err
 	}
-	resp, err := o.client.Do(req)
+	resp, err := o.controlClient.Do(req)
 	if err != nil {
 		return flags, err
 	}
 	defer resp.Body.Close()
-	_ = json.NewDecoder(resp.Body).Decode(&flags)
+	if resp.StatusCode >= 300 {
+		return flags, fmt.Errorf("target POST /api/chaos/reset HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&flags); err != nil {
+		return flags, err
+	}
 
 	resetReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil)
-	if rResp, rErr := o.client.Do(resetReq); rErr == nil {
+	if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
 		rResp.Body.Close()
 	}
 	if o.broker != nil {

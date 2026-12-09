@@ -47,12 +47,13 @@ func NewServer(
 	broker *sse.Broker,
 ) *Server {
 	return &Server{
-		cfg:     cfg,
-		store:   store,
-		orch:    orch,
-		canary:  sched,
-		metrics: metrics,
-		broker:  broker,
+		cfg:             cfg,
+		store:           store,
+		orch:            orch,
+		canary:          sched,
+		metrics:         metrics,
+		broker:          broker,
+		webhookMessages: make([]map[string]any, 0),
 	}
 }
 
@@ -103,17 +104,20 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) buildOverview(ctx context.Context) templates.OverviewData {
-	runs, _ := s.store.ListRuns(ctx, 50)
-	defects, _ := s.store.ListDefects(ctx, 200)
-	var latest *models.RunRecord
-	if len(runs) > 0 {
-		latest = &runs[0]
+func (s *Server) buildOverview(ctx context.Context, latestOverride *models.RunRecord) templates.OverviewData {
+	totalRuns, _ := s.store.CountRuns(ctx)
+	uniqueDefects, _ := s.store.CountDefects(ctx)
+	latest := latestOverride
+	if latest == nil {
+		runs, _ := s.store.ListRuns(ctx, 1)
+		if len(runs) > 0 {
+			latest = &runs[0]
+		}
 	}
 	return templates.OverviewData{
 		Canary:        s.canary.Status(),
-		TotalRuns:     len(runs),
-		UniqueDefects: len(defects),
+		TotalRuns:     totalRuns,
+		UniqueDefects: uniqueDefects,
 		LatestRun:     latest,
 		JaegerURL:     s.cfg.JaegerUIURL,
 	}
@@ -127,6 +131,23 @@ func (s *Server) safeChaosFlags(ctx context.Context) models.ChaosFlags {
 	return flags
 }
 
+func isValidChaosFlag(flag string) bool {
+	switch flag {
+	case "idempotency_broken",
+		"race_condition",
+		"idor_bypass",
+		"a11y_breaks",
+		"layout_shift_and_broken_assets",
+		"slow_queries",
+		"schema_drift",
+		"intermittent_500",
+		"xss_and_csrf_bypass":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
@@ -136,9 +157,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	overview := s.buildOverview(ctx)
-	flags := s.safeChaosFlags(ctx)
 	runs, _ := s.store.ListRuns(ctx, 20)
+	var latest *models.RunRecord
+	if len(runs) > 0 {
+		latest = &runs[0]
+	}
+	overview := s.buildOverview(ctx, latest)
+	flags := s.safeChaosFlags(ctx)
 	defects, _ := s.store.ListDefects(ctx, 50)
 	baselines, _ := s.store.ListBaselines(ctx, "main")
 	rems, _ := s.store.ListRemediations(ctx, 15)
@@ -167,7 +192,7 @@ func (s *Server) handleRunDetail(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOverviewPartial(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = templates.OverviewPartial(s.buildOverview(r.Context())).Render(r.Context(), w)
+	_ = templates.OverviewPartial(s.buildOverview(r.Context(), nil)).Render(r.Context(), w)
 }
 
 func (s *Server) handleChaosPartial(w http.ResponseWriter, r *http.Request) {
@@ -177,6 +202,11 @@ func (s *Server) handleChaosPartial(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request) {
 	flag := r.URL.Query().Get("flag")
+	if !isValidChaosFlag(flag) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "Unsupported chaos flag").Render(r.Context(), w)
+		return
+	}
 	val := r.URL.Query().Get("value") == "true"
 	flags, err := s.orch.SetChaosFlags(r.Context(), map[string]bool{flag: val})
 	notice := fmt.Sprintf("Set %s=%v on demo-target", flag, val)
@@ -254,7 +284,8 @@ func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid artifact path", http.StatusBadRequest)
 		return
 	}
-	if _, err := os.Stat(fullPath); err != nil {
+	fi, err := os.Stat(fullPath)
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
@@ -273,6 +304,7 @@ func (s *Server) handleListRunsAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Branch   string         `json:"branch"`
 		Mode     models.RunMode `json:"mode"`
@@ -330,6 +362,7 @@ func (s *Server) handleListBaselinesAPI(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		RunID  string `json:"run_id"`
 		Branch string `json:"branch"`
@@ -391,6 +424,7 @@ func (s *Server) handleGetChaosAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutChaosAPI(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var patch map[string]bool
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected JSON boolean map"})
@@ -423,6 +457,7 @@ func (s *Server) handleListRemediationsAPI(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		Trigger string `json:"trigger"`
 		Action  string `json:"action"`
