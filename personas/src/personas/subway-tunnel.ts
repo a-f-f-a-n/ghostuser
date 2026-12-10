@@ -106,24 +106,25 @@ export async function runSubwayTunnelPersona(opts: {
 
     // Double-click transfer submit to test idempotency under jitter/packet loss
     const t1 = Date.now();
-    await page.fill('#tx-recipient', 'Metro Clearing Ltd');
-    await page.fill('#tx-amount', '1000');
+    await page.fill(profile.selectors.transferRecipient, profile.testData.transferRecipient);
+    await page.fill(profile.selectors.transferAmount, String(profile.testData.transferAmountCents));
     await page.fill('#tx-memo', 'Subway tunnel mobile transfer');
 
-    await page.click('#transfer-submit');
-    await page.click('#transfer-submit');
+    await page.click(profile.selectors.transferSubmit);
+    await page.click(profile.selectors.transferSubmit);
 
     // Wait until both double-click submissions (and any automatic retry after packet drop) settle
     const deadline = Date.now() + 12000;
     while (settledTransferPosts < 2 && Date.now() < deadline) {
       await page.waitForTimeout(100);
     }
+    const statusSel = profile.selectors.transferStatus;
     await page.waitForFunction(
-      () => {
-        const el = document.getElementById('transfer-status');
+      (sel) => {
+        const el = document.querySelector(sel);
         return Boolean(el && el.textContent && el.textContent.trim().length > 0);
       },
-      undefined,
+      statusSel,
       { timeout: 6000 },
     );
     await page.waitForTimeout(150);
@@ -133,11 +134,11 @@ export async function runSubwayTunnelPersona(opts: {
     await page.waitForTimeout(180);
     await context.setOffline(false);
 
-    await page.goto(`${targetUrl}/dashboard`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${targetUrl}${profile.routes.dashboard}`, { waitUntil: 'domcontentloaded' });
     await page.goBack({ waitUntil: 'domcontentloaded' });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
-    const statusText = (await page.locator('#transfer-status').textContent()) ?? '';
+    const statusText = (await page.locator(statusSel).textContent()) ?? '';
     const afterRes = await page.request.get(`${targetUrl}/api/transfers`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
     });

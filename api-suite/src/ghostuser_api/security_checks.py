@@ -96,11 +96,13 @@ async def run_security_checks(
                     f"Authenticated Acme tenant accessed Globex order: "
                     f"GET={idor_get.status_code}, PATCH={idor_patch.status_code} (expected 403)."
                 ),
-                endpoint="/api/orders/:id",
+                endpoint=f"{prof.routes.api_orders}/:id",
                 stack_trace=f"IDORBypass: GET={idor_get.status_code} PATCH={idor_patch.status_code}",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders/ord-globex-1", headers=headers),
+                repro_curl=build_curl_repro(
+                    "GET", f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers
+                ),
             )
         )
 
@@ -115,7 +117,7 @@ async def run_security_checks(
     ]
     boundary_failures: list[str] = []
     for label, params, expected in boundary_cases:
-        resp = await client.get(f"{target_url}/api/orders", params=params, headers=headers)
+        resp = await client.get(f"{target_url}{prof.routes.api_orders}", params=params, headers=headers)
         if resp.status_code >= 500 or (expected == 400 and resp.status_code != 400):
             boundary_failures.append(f"{label}->{resp.status_code}")
 

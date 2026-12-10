@@ -276,15 +276,18 @@ export async function runRaceAuthPersona(opts: {
       severity: 'high',
       title: 'Race & Auth Boundary persona failed unexpectedly',
       description: msg,
-      endpoint: '/api/transfers',
+      endpoint: bundle.profile.routes.apiTransfers,
       selector: 'main',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
-      repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}/api/orders/ord-globex-1` }),
+      repro_curl: buildCurlRepro({
+        method: 'GET',
+        url: `${targetUrl}${bundle.profile.routes.apiOrders}/${bundle.profile.idor.crossTenantOrderId}`,
+      }),
       repro_playwright: buildPlaywrightRepro({
         targetUrl,
-        path: '/transfers',
+        path: bundle.profile.routes.transfers,
         actionNote: 'Run parallel context race and IDOR boundary checks',
       }),
     });

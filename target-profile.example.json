@@ -18,11 +18,24 @@
     "crossTenantOrderId": "ord-globex-1",
     "ownOrderId": "ord-acme-1"
   },
+  "locale": {
+    "currency": "CAD",
+    "timezone": "America/Toronto"
+  },
   "selectors": {
     "loginEmail": "#email",
     "loginPassword": "#password",
     "loginSubmit": "#login-submit",
+    "transferForm": "#transfer-form",
+    "transferRecipient": "#tx-recipient",
+    "transferAmount": "#tx-amount",
     "transferSubmit": "#transfer-submit",
+    "transferStatus": "#transfer-status",
+    "currentBalance": "#current-balance",
     "searchEcho": "#search-echo"
+  },
+  "testData": {
+    "transferRecipient": "Metro Clearing Ltd",
+    "transferAmountCents": 1000
   }
 }

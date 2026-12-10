@@ -121,7 +121,9 @@ async def run_schema_and_stateful_checks(
     target_url: str,
     token: str,
     trace_ctx: TraceContext,
+    profile: TargetProfile | None = None,
 ) -> tuple[list[StepResult], list[DefectFinding], int]:
+    prof = profile or load_target_profile()
     steps: list[StepResult] = []
     defects: list[DefectFinding] = []
     schema_drift_count = 0
@@ -133,7 +135,9 @@ async def run_schema_and_stateful_checks(
 
     # 1. Deterministic OpenAPI contract & stateful CRUD lifecycle verification (POST -> GET -> PATCH -> DELETE)
     t0 = time.monotonic()
-    spec_resp = await client.get(f"{target_url}/openapi.json", headers={"traceparent": trace_ctx.traceparent})
+    spec_resp = await client.get(
+        f"{target_url}{prof.routes.openapi}", headers={"traceparent": trace_ctx.traceparent}
+    )
     spec_resp.raise_for_status()
     spec = spec_resp.json()
 
@@ -143,10 +147,10 @@ async def run_schema_and_stateful_checks(
     create_payload = {
         "title": "GhostUser OpenAPI Contract Order",
         "amount_cents": 4200,
-        "currency": "CAD",
+        "currency": prof.locale.currency,
         "notes": "Stateful schema conformance probe",
     }
-    create_resp = await client.post(f"{target_url}/api/orders", json=create_payload, headers=headers)
+    create_resp = await client.post(f"{target_url}{prof.routes.api_orders}", json=create_payload, headers=headers)
     if create_resp.status_code >= 500:
         lifecycle_errors.append(f"POST /api/orders returned HTTP {create_resp.status_code}")
     elif create_resp.status_code != 201:

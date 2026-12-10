@@ -27,7 +27,7 @@ export async function runBoundarySafetyPersona(opts: {
     replayManifest: opts.replayManifest,
   });
 
-  const { page, targetUrl, traceCtx, steps, defects, artifacts } = bundle;
+  const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;
 
   try {
     const auth = await loginAsAlice(bundle);
@@ -35,17 +35,17 @@ export async function runBoundarySafetyPersona(opts: {
     // 1. Multi-byte Unicode / Emoji / RTL + Canadian DST edge cases
     const t0 = Date.now();
     const unicodeTitle = 'مرحبا 🚀 こんにちは 👨‍👩‍👧‍👦 Café Québec';
-    const validDstRes = await page.request.post(`${targetUrl}/api/orders`, {
+    const validDstRes = await page.request.post(`${targetUrl}${profile.routes.apiOrders}`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
       data: {
         title: unicodeTitle,
         amount_cents: 3350,
-        currency: 'CAD',
-        notes: 'RTL + multi-byte + America/Toronto fall-back DST boundary',
+        currency: profile.locale.currency,
+        notes: `RTL + multi-byte + ${profile.locale.timezone} fall-back DST boundary`,
         scheduled_at: '2026-11-01T01:30:00-04:00',
       },
     });
-    const springGapRes = await page.request.post(`${targetUrl}/api/orders`, {
+    const springGapRes = await page.request.post(`${targetUrl}${profile.routes.apiOrders}`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
       data: {
         title: 'DST Spring Gap Probe',
@@ -57,7 +57,7 @@ export async function runBoundarySafetyPersona(opts: {
     if (validDstRes.status() === 201 && springGapRes.status() === 400) {
       const created = (await validDstRes.json()) as { id: string; title: string };
       // Clean up test order so baseline store stays tidy
-      await page.request.delete(`${targetUrl}/api/orders/${created.id}`, {
+      await page.request.delete(`${targetUrl}${profile.routes.apiOrders}/${created.id}`, {
         headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
       });
       steps.push({
@@ -65,7 +65,7 @@ export async function runBoundarySafetyPersona(opts: {
         step_name: 'unicode_rtl_and_canadian_dst',
         status: 'passed',
         duration_ms: Date.now() - t0,
-        endpoint: '/api/orders',
+        endpoint: profile.routes.apiOrders,
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         detail: 'Unicode/RTL persisted cleanly; spring-forward DST gap rejected with 400',

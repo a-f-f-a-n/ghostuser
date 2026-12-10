@@ -84,9 +84,13 @@ export async function createPersonaContext(opts: {
   const viewport = opts.viewport ?? opts.replayManifest?.environment.viewport ?? { width: 1280, height: 800 };
   const isMobile = opts.isMobile ?? opts.replayManifest?.environment.is_mobile ?? false;
   const hasTouch = opts.hasTouch ?? opts.replayManifest?.environment.has_touch ?? false;
-  const timezoneId = opts.timezoneId ?? opts.replayManifest?.environment.timezone_id ?? 'America/Toronto';
+  const timezoneId = opts.timezoneId ?? opts.replayManifest?.environment.timezone_id ?? profile.locale.timezone;
   const mode = opts.mode ?? opts.replayManifest?.environment.mode ?? 'full';
-  const seed = opts.seed ?? opts.replayManifest?.random_seed ?? 20261208;
+  const envSeed = process.env.GHOSTUSER_SEED ? Number(process.env.GHOSTUSER_SEED) : undefined;
+  const seed =
+    opts.seed ??
+    opts.replayManifest?.random_seed ??
+    (envSeed && Number.isFinite(envSeed) ? envSeed >>> 0 : (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
   const startMs = Date.now();
 
   const context = await opts.browser.newContext({

@@ -31,10 +31,17 @@ class TargetIdor:
 
 
 @dataclass
+class TargetLocale:
+    currency: str = "CAD"
+    timezone: str = "America/Toronto"
+
+
+@dataclass
 class TargetProfile:
     routes: TargetRoutes = field(default_factory=TargetRoutes)
     auth: TargetAuth = field(default_factory=TargetAuth)
     idor: TargetIdor = field(default_factory=TargetIdor)
+    locale: TargetLocale = field(default_factory=TargetLocale)
 
 
 def load_target_profile(profile_path: str | None = None) -> TargetProfile:
@@ -47,6 +54,7 @@ def load_target_profile(profile_path: str | None = None) -> TargetProfile:
     routes_raw = raw.get("routes", {})
     auth_raw = raw.get("auth", {})
     idor_raw = raw.get("idor", {})
+    locale_raw = raw.get("locale", {})
 
     routes = TargetRoutes(
         login=routes_raw.get("login", TargetRoutes.login),
@@ -69,4 +77,8 @@ def load_target_profile(profile_path: str | None = None) -> TargetProfile:
         ),
         own_order_id=idor_raw.get("ownOrderId", idor_raw.get("own_order_id", TargetIdor.own_order_id)),
     )
-    return TargetProfile(routes=routes, auth=auth, idor=idor)
+    locale = TargetLocale(
+        currency=locale_raw.get("currency", TargetLocale.currency),
+        timezone=locale_raw.get("timezone", TargetLocale.timezone),
+    )
+    return TargetProfile(routes=routes, auth=auth, idor=idor, locale=locale)

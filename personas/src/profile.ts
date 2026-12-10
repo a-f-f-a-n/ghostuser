@@ -20,12 +20,25 @@ export interface TargetProfile {
     crossTenantOrderId: string;
     ownOrderId: string;
   };
+  locale: {
+    currency: string;
+    timezone: string;
+  };
   selectors: {
     loginEmail: string;
     loginPassword: string;
     loginSubmit: string;
+    transferForm: string;
+    transferRecipient: string;
+    transferAmount: string;
     transferSubmit: string;
+    transferStatus: string;
+    currentBalance: string;
     searchEcho: string;
+  };
+  testData: {
+    transferRecipient: string;
+    transferAmountCents: number;
   };
 }
 
@@ -49,12 +62,25 @@ export const DEFAULT_TARGET_PROFILE: TargetProfile = {
     crossTenantOrderId: 'ord-globex-1',
     ownOrderId: 'ord-acme-1',
   },
+  locale: {
+    currency: 'CAD',
+    timezone: 'America/Toronto',
+  },
   selectors: {
     loginEmail: '#email',
     loginPassword: '#password',
     loginSubmit: '#login-submit',
+    transferForm: '#transfer-form',
+    transferRecipient: '#tx-recipient',
+    transferAmount: '#tx-amount',
     transferSubmit: '#transfer-submit',
+    transferStatus: '#transfer-status',
+    currentBalance: '#current-balance',
     searchEcho: '#search-echo',
+  },
+  testData: {
+    transferRecipient: 'Metro Clearing Ltd',
+    transferAmountCents: 1000,
   },
 };
 
@@ -69,6 +95,8 @@ export function loadTargetProfile(profilePath?: string): TargetProfile {
     routes: { ...DEFAULT_TARGET_PROFILE.routes, ...(parsed.routes ?? {}) },
     auth: { ...DEFAULT_TARGET_PROFILE.auth, ...(parsed.auth ?? {}) },
     idor: { ...DEFAULT_TARGET_PROFILE.idor, ...(parsed.idor ?? {}) },
+    locale: { ...DEFAULT_TARGET_PROFILE.locale, ...(parsed.locale ?? {}) },
     selectors: { ...DEFAULT_TARGET_PROFILE.selectors, ...(parsed.selectors ?? {}) },
+    testData: { ...DEFAULT_TARGET_PROFILE.testData, ...(parsed.testData ?? {}) },
   };
 }
