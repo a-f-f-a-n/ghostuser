@@ -84,19 +84,64 @@ export const DEFAULT_TARGET_PROFILE: TargetProfile = {
   },
 };
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function mergeStringSection<T extends Record<string, string>>(defaults: T, raw: unknown, sectionName: string): T {
+  if (raw === undefined) return { ...defaults };
+  if (!isPlainObject(raw)) {
+    throw new Error(`Invalid TargetProfile.${sectionName}: expected JSON object`);
+  }
+  const out = { ...defaults };
+  for (const key of Object.keys(defaults) as Array<keyof T>) {
+    const val = raw[key as string];
+    if (val !== undefined && val !== null) {
+      if (typeof val !== 'string') {
+        throw new Error(`Invalid TargetProfile.${sectionName}.${String(key)}: expected string`);
+      }
+      out[key] = val as T[keyof T];
+    }
+  }
+  return out;
+}
+
 export function loadTargetProfile(profilePath?: string): TargetProfile {
   const pathToLoad = profilePath ?? process.env.GHOSTUSER_TARGET_PROFILE?.trim();
   if (!pathToLoad) {
     return structuredClone(DEFAULT_TARGET_PROFILE);
   }
   const raw = fs.readFileSync(pathToLoad, 'utf8');
-  const parsed = JSON.parse(raw) as Partial<TargetProfile>;
+  const parsed: unknown = JSON.parse(raw);
+  if (!isPlainObject(parsed)) {
+    throw new Error('Invalid TargetProfile: root must be a JSON object');
+  }
+  let transferAmountCents = DEFAULT_TARGET_PROFILE.testData.transferAmountCents;
+  let transferRecipient = DEFAULT_TARGET_PROFILE.testData.transferRecipient;
+  if (parsed.testData !== undefined) {
+    if (!isPlainObject(parsed.testData)) {
+      throw new Error('Invalid TargetProfile.testData: expected JSON object');
+    }
+    if (parsed.testData.transferRecipient !== undefined && parsed.testData.transferRecipient !== null) {
+      if (typeof parsed.testData.transferRecipient !== 'string' || !parsed.testData.transferRecipient.trim()) {
+        throw new Error('Invalid TargetProfile.testData.transferRecipient: expected non-empty string');
+      }
+      transferRecipient = parsed.testData.transferRecipient;
+    }
+    if (parsed.testData.transferAmountCents !== undefined && parsed.testData.transferAmountCents !== null) {
+      const amt = parsed.testData.transferAmountCents;
+      if (typeof amt !== 'number' || !Number.isInteger(amt) || amt <= 0) {
+        throw new Error('Invalid TargetProfile.testData.transferAmountCents: expected positive integer');
+      }
+      transferAmountCents = amt;
+    }
+  }
   return {
-    routes: { ...DEFAULT_TARGET_PROFILE.routes, ...(parsed.routes ?? {}) },
-    auth: { ...DEFAULT_TARGET_PROFILE.auth, ...(parsed.auth ?? {}) },
-    idor: { ...DEFAULT_TARGET_PROFILE.idor, ...(parsed.idor ?? {}) },
-    locale: { ...DEFAULT_TARGET_PROFILE.locale, ...(parsed.locale ?? {}) },
-    selectors: { ...DEFAULT_TARGET_PROFILE.selectors, ...(parsed.selectors ?? {}) },
-    testData: { ...DEFAULT_TARGET_PROFILE.testData, ...(parsed.testData ?? {}) },
+    routes: mergeStringSection(DEFAULT_TARGET_PROFILE.routes, parsed.routes, 'routes'),
+    auth: mergeStringSection(DEFAULT_TARGET_PROFILE.auth, parsed.auth, 'auth'),
+    idor: mergeStringSection(DEFAULT_TARGET_PROFILE.idor, parsed.idor, 'idor'),
+    locale: mergeStringSection(DEFAULT_TARGET_PROFILE.locale, parsed.locale, 'locale'),
+    selectors: mergeStringSection(DEFAULT_TARGET_PROFILE.selectors, parsed.selectors, 'selectors'),
+    testData: { transferRecipient, transferAmountCents },
   };
 }

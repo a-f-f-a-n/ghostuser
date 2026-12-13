@@ -1,9 +1,17 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Browser } from 'playwright';
-import { captureAnnotatedScreenshot } from '../artifacts';
+import { captureAnnotatedScreenshot, screenshotPathForIndex } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
 import type { PersonaRunResult, ReplayManifest } from '../types';
 import { createPersonaContext, finalizePersonaContext } from './shared';
+
+function flattenAxeTarget(target: unknown): string {
+  if (Array.isArray(target)) {
+    const parts = target.map((entry) => flattenAxeTarget(entry)).filter(Boolean);
+    return parts.join(' ') || 'main';
+  }
+  return typeof target === 'string' && target.trim().length > 0 ? target : 'main';
+}
 
 export async function runKeyboardA11yPersona(opts: {
   browser: Browser;
@@ -34,76 +42,168 @@ export async function runKeyboardA11yPersona(opts: {
     // 1. Navigate login strictly with Tab / Enter
     const t0 = Date.now();
     await page.goto(`${targetUrl}${profile.routes.login}`, { waitUntil: 'domcontentloaded' });
-    await page.keyboard.press('Tab'); // skip/nav link or first control
-    const submitId = profile.selectors.loginSubmit.replace(/^#/, '');
+    const emailInput = page.locator(profile.selectors.loginEmail).first();
+    if ((await emailInput.count()) > 0 && (await emailInput.inputValue()).trim() === '') {
+      await emailInput.fill(profile.auth.email);
+    }
+    const passwordInput = page.locator(profile.selectors.loginPassword).first();
+    if ((await passwordInput.count()) > 0 && (await passwordInput.inputValue()).trim() === '') {
+      await passwordInput.fill(profile.auth.password);
+    }
+
+    await page.keyboard.press('Tab');
     let focusedSubmit = false;
-    for (let i = 0; i < 10; i++) {
-      const activeId = await page.evaluate(() => document.activeElement?.id || '');
-      if (activeId === submitId) {
+    for (let i = 0; i < 15; i++) {
+      const matched = await page.evaluate((submitSel) => {
+        const el = document.activeElement;
+        if (!el) return false;
+        try {
+          return el.matches(submitSel);
+        } catch {
+          return false;
+        }
+      }, profile.selectors.loginSubmit);
+      if (matched) {
         focusedSubmit = true;
         break;
       }
       await page.keyboard.press('Tab');
     }
+
     if (!focusedSubmit) {
+      const shot = screenshotPathForIndex(artifacts, defects.length);
+      const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
+        selector: profile.selectors.loginSubmit,
+        title: `Tab navigation failed to reach ${profile.selectors.loginSubmit}`,
+        traceId: traceCtx.traceId,
+      });
+      steps.push({
+        persona: 'keyboard-a11y',
+        step_name: 'keyboard_login_navigation',
+        status: 'failed',
+        duration_ms: Date.now() - t0,
+        endpoint: profile.routes.login,
+        selector: profile.selectors.loginSubmit,
+        trace_id: traceCtx.traceId,
+        traceparent: traceCtx.traceparent,
+        detail: `Tab traversal did not focus submit control ${profile.selectors.loginSubmit} within 15 steps`,
+      });
+      defects.push({
+        persona: 'keyboard-a11y',
+        category: 'accessibility',
+        severity: 'high',
+        title: `Login submit control unreachable via Tab navigation on ${profile.routes.login}`,
+        description: `Sequential Tab presses could not reach ${profile.selectors.loginSubmit} within 15 stops (WCAG 2.1.1 Keyboard).`,
+        endpoint: profile.routes.login,
+        selector: profile.selectors.loginSubmit,
+        stack_trace: `KeyboardUnreachable: ${profile.selectors.loginSubmit} at ${profile.routes.login}`,
+        trace_id: traceCtx.traceId,
+        traceparent: traceCtx.traceparent,
+        repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.login}` }),
+        repro_playwright: buildPlaywrightRepro({
+          targetUrl,
+          path: profile.routes.login,
+          selector: profile.selectors.loginSubmit,
+          actionNote: `Press Tab through login form and assert ${profile.selectors.loginSubmit} receives focus`,
+        }),
+        screenshot_path: shotOk ? shot.rel : undefined,
+      });
+      // Focus explicitly only so downstream dashboard/orders checks can still execute
       await page.locator(profile.selectors.loginSubmit).focus();
+    } else {
+      steps.push({
+        persona: 'keyboard-a11y',
+        step_name: 'keyboard_login_navigation',
+        status: 'passed',
+        duration_ms: Date.now() - t0,
+        endpoint: profile.routes.login,
+        selector: profile.selectors.loginSubmit,
+        trace_id: traceCtx.traceId,
+        traceparent: traceCtx.traceparent,
+      });
     }
+
     await Promise.all([
       page.waitForURL((u) => u.pathname.includes(profile.routes.dashboard)),
       page.keyboard.press('Enter'),
     ]);
-
-    steps.push({
-      persona: 'keyboard-a11y',
-      step_name: 'keyboard_login_navigation',
-      status: 'passed',
-      duration_ms: Date.now() - t0,
-      endpoint: profile.routes.login,
-      selector: profile.selectors.loginSubmit,
-      trace_id: traceCtx.traceId,
-      traceparent: traceCtx.traceparent,
-    });
 
     // 2. Check focus visibility, Shift+Tab, Escape, and keyboard traps across dashboard & orders
     for (const routePath of [profile.routes.dashboard, profile.routes.orders]) {
       const tStep = Date.now();
       await page.goto(`${targetUrl}${routePath}`, { waitUntil: 'domcontentloaded' });
 
+      const focusableCount = await page.evaluate(() => {
+        const candidates = document.querySelectorAll(
+          'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        let visible = 0;
+        for (const el of candidates) {
+          const style = getComputedStyle(el);
+          if (style.display !== 'none' && style.visibility !== 'hidden') {
+            visible += 1;
+          }
+        }
+        return visible;
+      });
+
       await page.evaluate(() => {
-        (window as unknown as { __ghostuserLastEl?: Element | null }).__ghostuserLastEl = null;
-        (window as unknown as { __ghostuserSameCount?: number }).__ghostuserSameCount = 0;
+        const w = window as unknown as {
+          __ghostuserVisitedEls?: Element[];
+          __ghostuserSameCount?: number;
+        };
+        w.__ghostuserVisitedEls = [];
+        w.__ghostuserSameCount = 0;
       });
 
       const visitedSignatures: string[] = [];
       let trappedSelector = '';
       for (let i = 0; i < 14; i++) {
         await page.keyboard.press('Tab');
-        const info = await page.evaluate(() => {
+        const info = await page.evaluate((minFocusableForCycle) => {
           const w = window as unknown as {
-            __ghostuserLastEl?: Element | null;
+            __ghostuserVisitedEls?: Element[];
             __ghostuserSameCount?: number;
           };
+          const visited = (w.__ghostuserVisitedEls = w.__ghostuserVisitedEls ?? []);
           const el = document.activeElement as HTMLElement | null;
-          if (!el) return { tag: 'NONE', sig: 'none', sameCount: 0, hasOutline: true };
-          if (w.__ghostuserLastEl === el && el.tagName !== 'BODY') {
+          if (!el) return { tag: 'NONE', sig: 'none', sameCount: 0, twoCycle: false };
+
+          const prev = visited.length > 0 ? visited[visited.length - 1] : null;
+          if (prev === el && el.tagName !== 'BODY') {
             w.__ghostuserSameCount = (w.__ghostuserSameCount ?? 0) + 1;
           } else {
             w.__ghostuserSameCount = 0;
           }
-          w.__ghostuserLastEl = el;
-          const cs = getComputedStyle(el);
-          const hasOutline = cs.outlineStyle !== 'none' || cs.boxShadow !== 'none';
-          const label = (el.getAttribute('href') || el.getAttribute('name') || el.textContent || '').trim().slice(0, 20);
-          const sig = el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}[${label}]`;
+          visited.push(el);
+
+          let twoCycle = false;
+          if (visited.length >= 4 && el.tagName !== 'BODY' && minFocusableForCycle) {
+            const len = visited.length;
+            twoCycle =
+              visited[len - 1] !== visited[len - 2] &&
+              visited[len - 1] === visited[len - 3] &&
+              visited[len - 2] === visited[len - 4];
+          }
+
+          let sig = el.tagName.toLowerCase();
+          if (el.id) {
+            sig = `#${CSS.escape(el.id)}`;
+          } else if (el.getAttribute('name')) {
+            sig = `${sig}[name="${CSS.escape(el.getAttribute('name')!)}"]`;
+          } else if (el.getAttribute('href')) {
+            sig = `${sig}[href="${CSS.escape(el.getAttribute('href')!)}"]`;
+          }
+
           return {
             tag: el.tagName,
             sig,
             sameCount: w.__ghostuserSameCount ?? 0,
-            hasOutline,
+            twoCycle,
           };
-        });
+        }, focusableCount >= 3);
         visitedSignatures.push(info.sig);
-        if (info.sameCount >= 2 && info.tag !== 'BODY') {
+        if ((info.sameCount >= 2 || info.twoCycle) && info.tag !== 'BODY') {
           trappedSelector = info.sig;
           break;
         }
@@ -124,15 +224,17 @@ export async function runKeyboardA11yPersona(opts: {
         }
       }
 
+      const routeSlug = routePath.replace(/^\/+/, '').replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
       if (trappedSelector) {
-        const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
+        const shot = screenshotPathForIndex(artifacts, defects.length);
+        const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
           selector: trappedSelector,
           title: `Keyboard focus trap detected on ${routePath}`,
           traceId: traceCtx.traceId,
         });
         steps.push({
           persona: 'keyboard-a11y',
-          step_name: `keyboard_trap_check_${routePath.replace('/', '')}`,
+          step_name: `keyboard_trap_check_${routeSlug}`,
           status: 'failed',
           duration_ms: Date.now() - tStep,
           endpoint: routePath,
@@ -159,12 +261,12 @@ export async function runKeyboardA11yPersona(opts: {
             selector: trappedSelector,
             actionNote: `Focus ${trappedSelector} and press Tab; focus must move forward`,
           }),
-          screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
+          screenshot_path: shotOk ? shot.rel : undefined,
         });
       } else {
         steps.push({
           persona: 'keyboard-a11y',
-          step_name: `keyboard_trap_check_${routePath.replace('/', '')}`,
+          step_name: `keyboard_trap_check_${routeSlug}`,
           status: 'passed',
           duration_ms: Date.now() - tStep,
           endpoint: routePath,
@@ -182,15 +284,16 @@ export async function runKeyboardA11yPersona(opts: {
 
       if (axeResults.violations.length > 0) {
         const first = axeResults.violations[0];
-        const firstTarget = String(first.nodes[0]?.target?.[0] ?? 'main');
-        const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
+        const firstTarget = flattenAxeTarget(first.nodes[0]?.target?.[0] ?? 'main');
+        const shot = screenshotPathForIndex(artifacts, defects.length);
+        const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
           selector: firstTarget,
           title: `WCAG ${first.id} (${axeResults.violations.length} violations)`,
           traceId: traceCtx.traceId,
         });
         steps.push({
           persona: 'keyboard-a11y',
-          step_name: `axe_wcag_audit_${routePath.replace('/', '')}`,
+          step_name: `axe_wcag_audit_${routeSlug}`,
           status: 'failed',
           duration_ms: Date.now() - tAxe,
           endpoint: routePath,
@@ -201,7 +304,7 @@ export async function runKeyboardA11yPersona(opts: {
         });
 
         for (const v of axeResults.violations) {
-          const sel = String(v.nodes[0]?.target?.[0] ?? 'main');
+          const sel = flattenAxeTarget(v.nodes[0]?.target?.[0] ?? 'main');
           const severity = v.impact === 'critical' ? 'critical' : v.impact === 'serious' ? 'high' : 'medium';
           defects.push({
             persona: 'keyboard-a11y',
@@ -221,13 +324,13 @@ export async function runKeyboardA11yPersona(opts: {
               selector: sel,
               actionNote: `Run AxeBuilder on ${routePath}; violation ${v.id} triggered on ${sel}`,
             }),
-            screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
+            screenshot_path: shotOk ? shot.rel : undefined,
           });
         }
       } else {
         steps.push({
           persona: 'keyboard-a11y',
-          step_name: `axe_wcag_audit_${routePath.replace('/', '')}`,
+          step_name: `axe_wcag_audit_${routeSlug}`,
           status: 'passed',
           duration_ms: Date.now() - tAxe,
           endpoint: routePath,
@@ -238,6 +341,11 @@ export async function runKeyboardA11yPersona(opts: {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const shot = screenshotPathForIndex(artifacts, defects.length);
+    const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
+      title: `Keyboard-a11y unhandled error: ${msg}`,
+      traceId: traceCtx.traceId,
+    });
     steps.push({
       persona: 'keyboard-a11y',
       step_name: 'keyboard_a11y_execution',
@@ -253,17 +361,18 @@ export async function runKeyboardA11yPersona(opts: {
       severity: 'high',
       title: 'Keyboard & Accessibility persona execution failed',
       description: msg,
-      endpoint: '/dashboard',
+      endpoint: profile.routes.dashboard,
       selector: 'body',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
-      repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}/dashboard` }),
+      repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
       repro_playwright: buildPlaywrightRepro({
         targetUrl,
-        path: '/dashboard',
+        path: profile.routes.dashboard,
         actionNote: 'Run keyboard navigation & Axe WCAG audit',
       }),
+      screenshot_path: shotOk ? shot.rel : undefined,
     });
   }
 

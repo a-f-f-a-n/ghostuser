@@ -14,7 +14,7 @@ export function createSeededRng(seed = 20261208): () => number {
   let state = seed >>> 0;
   return () => {
     state = (1664525 * state + 1013904223) >>> 0;
-    return state / 0xffffffff;
+    return state / 0x100000000;
   };
 }
 
@@ -50,6 +50,14 @@ export async function enableCdpNetworkAndCpuChaos(
   }
 }
 
+function sameUrlPath(a: string, b: string): boolean {
+  try {
+    return new URL(a).pathname === new URL(b).pathname;
+  } catch {
+    return a === b;
+  }
+}
+
 export async function attachPacketLossRoute(
   page: Page,
   targetOrigin: string,
@@ -58,24 +66,36 @@ export async function attachPacketLossRoute(
 ): Promise<() => void> {
   const rng = createSeededRng(config.seed ?? 20261208);
   const startMs = config.startTimeMs ?? Date.now();
+  let normalizedOrigin = targetOrigin.replace(/\/$/, '');
+  try {
+    normalizedOrigin = new URL(targetOrigin).origin;
+  } catch {
+    // Fallback to trimmed string when non-URL passed in unit contexts
+  }
+  const routePattern = `${normalizedOrigin}/**`;
   let active = true;
   let seq = 0;
+  const pendingTimers = new Set<{ timer: ReturnType<typeof setTimeout>; resolve: () => void }>();
 
   const handler = async (route: Route) => {
     if (!active) {
-      await route.continue();
+      await route.continue().catch(() => {});
       return;
     }
     const req = route.request();
     const url = req.url();
     const rType = req.resourceType();
     // Apply packet loss & jitter selectively on background XHR/fetch mutations or secondary GETs
-    if (url.startsWith(targetOrigin) && (rType === 'fetch' || rType === 'xhr')) {
+    if ((url === normalizedOrigin || url.startsWith(`${normalizedOrigin}/`)) && (rType === 'fetch' || rType === 'xhr')) {
       const idx = seq++;
+      const rngDecision = computeFaultDecision(rng, config);
       const replayEntry = config.replaySchedule?.[idx];
-      const decision = replayEntry
+      const matchesReplay = Boolean(
+        replayEntry && replayEntry.method === req.method() && sameUrlPath(replayEntry.url, url),
+      );
+      const decision = matchesReplay && replayEntry
         ? { drop: replayEntry.drop, delayMs: replayEntry.delay_ms }
-        : computeFaultDecision(rng, config);
+        : rngDecision;
 
       config.recordedSchedule?.push({
         seq: idx,
@@ -88,19 +108,39 @@ export async function attachPacketLossRoute(
       });
 
       if (decision.delayMs > 0) {
-        await new Promise((r) => setTimeout(r, decision.delayMs));
+        await new Promise<void>((resolve) => {
+          const entry = {
+            timer: null as unknown as ReturnType<typeof setTimeout>,
+            resolve: () => {
+              pendingTimers.delete(entry);
+              resolve();
+            },
+          };
+          entry.timer = setTimeout(entry.resolve, decision.delayMs);
+          pendingTimers.add(entry);
+        });
+      }
+      if (!active) {
+        await route.continue().catch(() => {});
+        return;
       }
       if (decision.drop) {
         onDrop?.(url);
-        await route.abort('connectionreset');
+        await route.abort('connectionreset').catch(() => {});
         return;
       }
     }
-    await route.continue();
+    await route.continue().catch(() => {});
   };
 
-  await page.route(`${targetOrigin}/**`, handler);
+  await page.route(routePattern, handler);
   return () => {
     active = false;
+    for (const entry of Array.from(pendingTimers)) {
+      clearTimeout(entry.timer);
+      entry.resolve();
+    }
+    pendingTimers.clear();
+    void page.unroute(routePattern, handler).catch(() => {});
   };
 }

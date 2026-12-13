@@ -5,7 +5,7 @@ import { runKeyboardA11yPersona } from './personas/keyboard-a11y';
 import { runRaceAuthPersona } from './personas/race-auth';
 import { runSubwayTunnelPersona } from './personas/subway-tunnel';
 import { runVisualStabilityPersona } from './personas/visual-stability';
-import { emitOtlpSpan, parseOrCreateTraceContext } from './tracing';
+import { emitOtlpSpan, parseOrCreateTraceContext, parseTraceparentExact } from './tracing';
 import {
   ALL_PERSONAS,
   type PersonaName,
@@ -70,6 +70,13 @@ async function getOrLaunchSharedBrowser(): Promise<Browser> {
 }
 
 export async function closeSharedBrowser(): Promise<void> {
+  if (sharedBrowserLaunching) {
+    try {
+      await sharedBrowserLaunching;
+    } catch {
+      // Ignore launch errors during shutdown
+    }
+  }
   if (sharedBrowser) {
     const b = sharedBrowser;
     sharedBrowser = null;
@@ -82,7 +89,7 @@ export async function executePersonasRun(
   opts: { reuseBrowser?: boolean } = {},
 ): Promise<RunResponse> {
   const startMs = Date.now();
-  const rootTrace = parseOrCreateTraceContext(req.traceparent);
+  const rootTrace = parseOrCreateTraceContext(req.traceparent ?? req.replay_manifest?.traceparent);
   const artifactsDir = req.artifacts_dir || process.env.ARTIFACTS_DIR || '/data/artifacts';
   const requested: PersonaName[] =
     req.personas && req.personas.length > 0 ? req.personas : [...ALL_PERSONAS];
@@ -128,12 +135,18 @@ export async function executePersonasRun(
         case 'visual-stability':
           res = await runVisualStabilityPersona(commonOpts);
           break;
+        default: {
+          const _exhaustive: never = persona;
+          throw new Error(`Unsupported persona: ${String(_exhaustive)}`);
+        }
       }
       results.push(res);
 
+      const personaTrace = parseTraceparentExact(res.traceparent) ?? rootTrace;
       await emitOtlpSpan({
         name: `persona.${persona}`,
-        traceCtx: parseOrCreateTraceContext(res.traceparent),
+        traceCtx: personaTrace,
+        parentSpanId: personaTrace.spanId !== rootTrace.spanId ? rootTrace.spanId : undefined,
         startTimeMs: pStart,
         endTimeMs: Date.now(),
         statusOk: res.status === 'passed',

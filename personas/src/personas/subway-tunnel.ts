@@ -1,5 +1,5 @@
 import type { Browser } from 'playwright';
-import { captureAnnotatedScreenshot } from '../artifacts';
+import { captureAnnotatedScreenshot, screenshotPathForIndex } from '../artifacts';
 import { attachPacketLossRoute, enableCdpNetworkAndCpuChaos } from '../cdp-chaos';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
 import type { PersonaRunResult, ReplayManifest } from '../types';
@@ -51,6 +51,9 @@ export async function runSubwayTunnelPersona(opts: {
     const beforeRes = await page.request.get(`${targetUrl}${profile.routes.apiTransfers}`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
     });
+    if (!beforeRes.ok()) {
+      throw new Error(`GET ${profile.routes.apiTransfers} returned ${beforeRes.status()}`);
+    }
     const beforeData = (await beforeRes.json()) as { balance_cents: number };
     const beforeBalance = beforeData.balance_cents;
 
@@ -85,8 +88,16 @@ export async function runSubwayTunnelPersona(opts: {
     const server500Responses: string[] = [];
     const createdTransferIds = new Set<string>();
     let settledTransferPosts = 0;
+    const isTransferPost = (reqUrl: string, method: string): boolean => {
+      if (method !== 'POST') return false;
+      try {
+        return new URL(reqUrl).pathname === profile.routes.apiTransfers;
+      } catch {
+        return reqUrl.includes(profile.routes.apiTransfers);
+      }
+    };
     page.on('response', async (res) => {
-      if (res.url().includes('/api/transfers') && res.request().method() === 'POST') {
+      if (isTransferPost(res.url(), res.request().method())) {
         if (res.status() >= 500) {
           server500Responses.push(`${res.status()} ${res.url()}`);
           settledTransferPosts += 1;
@@ -104,21 +115,27 @@ export async function runSubwayTunnelPersona(opts: {
       }
     });
 
+    const expectedAmount = profile.testData.transferAmountCents;
+    const recipient = profile.testData.transferRecipient;
+    const currency = profile.locale.currency;
+    const statusSel = profile.selectors.transferStatus;
+
     // Double-click transfer submit to test idempotency under jitter/packet loss
     const t1 = Date.now();
-    await page.fill(profile.selectors.transferRecipient, profile.testData.transferRecipient);
-    await page.fill(profile.selectors.transferAmount, String(profile.testData.transferAmountCents));
-    await page.fill('#tx-memo', 'Subway tunnel mobile transfer');
+    await page.fill(profile.selectors.transferRecipient, recipient);
+    await page.fill(profile.selectors.transferAmount, String(expectedAmount));
+    if ((await page.locator('#tx-memo').count()) > 0) {
+      await page.fill('#tx-memo', 'Subway tunnel mobile transfer');
+    }
 
     await page.click(profile.selectors.transferSubmit);
     await page.click(profile.selectors.transferSubmit);
 
     // Wait until both double-click submissions (and any automatic retry after packet drop) settle
-    const deadline = Date.now() + 12000;
+    const deadline = Date.now() + 9000;
     while (settledTransferPosts < 2 && Date.now() < deadline) {
       await page.waitForTimeout(100);
     }
-    const statusSel = profile.selectors.transferStatus;
     await page.waitForFunction(
       (sel) => {
         const el = document.querySelector(sel);
@@ -128,6 +145,7 @@ export async function runSubwayTunnelPersona(opts: {
       { timeout: 6000 },
     );
     await page.waitForTimeout(150);
+    const statusText = (await page.locator(statusSel).textContent()) ?? '';
 
     // Emulate mid-flight offline/online drop & recovery + Back/Refresh resilience check
     await context.setOffline(true);
@@ -138,150 +156,152 @@ export async function runSubwayTunnelPersona(opts: {
     await page.goBack({ waitUntil: 'domcontentloaded' });
     await page.reload({ waitUntil: 'domcontentloaded' });
 
-    const statusText = (await page.locator(statusSel).textContent()) ?? '';
-    const afterRes = await page.request.get(`${targetUrl}/api/transfers`, {
+    const afterRes = await page.request.get(`${targetUrl}${profile.routes.apiTransfers}`, {
       headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
     });
+    if (!afterRes.ok()) {
+      throw new Error(`GET ${profile.routes.apiTransfers} returned ${afterRes.status()}`);
+    }
     const afterData = (await afterRes.json()) as { balance_cents: number };
     const deducted = beforeBalance - afterData.balance_cents;
 
-    if (server500Responses.length > 0 || statusText.includes('500')) {
-      const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
-        selector: '#transfer-status',
-        title: 'HTTP 500 during mobile packet-loss transfer',
-        traceId: traceCtx.traceId,
-      });
+    const has500 = server500Responses.length > 0 || statusText.includes('500');
+    const idempotencyViolated = deducted > expectedAmount || createdTransferIds.size > 1;
+    const transferUnsettled = !has500 && !idempotencyViolated && deducted !== expectedAmount;
+
+    if (has500 || idempotencyViolated || transferUnsettled) {
+      const failureDetails: string[] = [];
+      if (has500) {
+        failureDetails.push(`Server returned 500 under mobile retry (${server500Responses.join(', ')})`);
+        const shot = screenshotPathForIndex(artifacts, defects.length);
+        const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
+          selector: statusSel,
+          title: 'HTTP 500 during mobile packet-loss transfer',
+          traceId: traceCtx.traceId,
+        });
+        defects.push({
+          persona: 'subway-tunnel',
+          category: 'reliability',
+          severity: 'critical',
+          title: `Transient HTTP 500 on POST ${profile.routes.apiTransfers} during mobile retry`,
+          description: `Transfer submission hit HTTP 500 under 15% packet loss / offline drop (${droppedCount} dropped packets).`,
+          endpoint: profile.routes.apiTransfers,
+          selector: profile.selectors.transferSubmit,
+          stack_trace: `HTTP 500 Internal Server Error at POST ${profile.routes.apiTransfers}`,
+          trace_id: traceCtx.traceId,
+          traceparent: traceCtx.traceparent,
+          repro_curl: buildCurlRepro({
+            method: 'POST',
+            url: `${targetUrl}${profile.routes.apiTransfers}`,
+            headers: {
+              Authorization: 'Bearer <TOKEN>',
+              'Idempotency-Key': 'repro-subway-001',
+              traceparent: traceCtx.traceparent,
+            },
+            body: { recipient, amount_cents: expectedAmount, currency },
+          }),
+          repro_playwright: buildPlaywrightRepro({
+            targetUrl,
+            path: profile.routes.transfers,
+            selector: profile.selectors.transferSubmit,
+            actionNote: `Double-click ${profile.selectors.transferSubmit} under 15% packet loss and verify zero 500 errors`,
+          }),
+          screenshot_path: shotOk ? shot.rel : undefined,
+        });
+      }
+
+      if (idempotencyViolated) {
+        failureDetails.push(
+          `Double-click created ${createdTransferIds.size} transfers and deducted ${deducted}c (expected ${expectedAmount}c)`,
+        );
+        const shot = screenshotPathForIndex(artifacts, defects.length);
+        const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
+          selector: profile.selectors.currentBalance,
+          title: `Idempotency broken: ${createdTransferIds.size} transfers created (deducted ${deducted}c)`,
+          traceId: traceCtx.traceId,
+        });
+        defects.push({
+          persona: 'subway-tunnel',
+          category: 'idempotency',
+          severity: 'critical',
+          title: 'Duplicate balance deduction on double-clicked transfer with Idempotency-Key',
+          description: `Expected balance deduction of ${expectedAmount} cents, but observed ${deducted} cents (${beforeBalance} -> ${afterData.balance_cents}). Idempotency-Key replay failed to deduplicate.`,
+          endpoint: profile.routes.apiTransfers,
+          selector: profile.selectors.transferSubmit,
+          stack_trace: `IdempotencyViolation: double-click deducted ${deducted}c instead of ${expectedAmount}c`,
+          trace_id: traceCtx.traceId,
+          traceparent: traceCtx.traceparent,
+          repro_curl: buildCurlRepro({
+            method: 'POST',
+            url: `${targetUrl}${profile.routes.apiTransfers}`,
+            headers: {
+              Authorization: 'Bearer <TOKEN>',
+              'Idempotency-Key': 'repro-idem-doubleclick',
+              traceparent: traceCtx.traceparent,
+            },
+            body: { recipient, amount_cents: expectedAmount, currency },
+          }),
+          repro_playwright: buildPlaywrightRepro({
+            targetUrl,
+            path: profile.routes.transfers,
+            selector: profile.selectors.transferSubmit,
+            actionNote: `Double-click ${profile.selectors.transferSubmit} and assert balance drops by ${expectedAmount} cents only once`,
+          }),
+          screenshot_path: shotOk ? shot.rel : undefined,
+        });
+      }
+
+      if (transferUnsettled) {
+        failureDetails.push(
+          `Expected single ${expectedAmount}c deduction, observed ${deducted}c (status=${statusText})`,
+        );
+        const shot = screenshotPathForIndex(artifacts, defects.length);
+        const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
+          selector: statusSel,
+          title: `Transfer failed to settle under mobile packet loss (deducted ${deducted}c)`,
+          traceId: traceCtx.traceId,
+        });
+        defects.push({
+          persona: 'subway-tunnel',
+          category: 'reliability',
+          severity: 'high',
+          title: 'Transfer did not complete cleanly under 15% mobile packet loss',
+          description: `Double-clicked ${expectedAmount}c transfer resulted in net deduction of ${deducted} cents (${beforeBalance} -> ${afterData.balance_cents}).`,
+          endpoint: profile.routes.apiTransfers,
+          selector: profile.selectors.transferSubmit,
+          stack_trace: `TransferUnsettled: deducted=${deducted}c expected=${expectedAmount}c`,
+          trace_id: traceCtx.traceId,
+          traceparent: traceCtx.traceparent,
+          repro_curl: buildCurlRepro({
+            method: 'POST',
+            url: `${targetUrl}${profile.routes.apiTransfers}`,
+            headers: {
+              Authorization: 'Bearer <TOKEN>',
+              'Idempotency-Key': 'repro-subway-001',
+              traceparent: traceCtx.traceparent,
+            },
+            body: { recipient, amount_cents: expectedAmount, currency },
+          }),
+          repro_playwright: buildPlaywrightRepro({
+            targetUrl,
+            path: profile.routes.transfers,
+            selector: profile.selectors.transferSubmit,
+            actionNote: `Submit transfer under 15% packet loss and verify retry settles for ${expectedAmount} cents`,
+          }),
+          screenshot_path: shotOk ? shot.rel : undefined,
+        });
+      }
+
       steps.push({
         persona: 'subway-tunnel',
         step_name: 'double_click_idempotent_transfer',
         status: 'failed',
         duration_ms: Date.now() - t1,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
+        endpoint: profile.routes.apiTransfers,
+        selector: profile.selectors.transferSubmit,
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
-        detail: `Server returned 500 under mobile retry (${server500Responses.join(', ')})`,
-      });
-      defects.push({
-        persona: 'subway-tunnel',
-        category: 'reliability',
-        severity: 'critical',
-        title: 'Transient HTTP 500 on POST /api/transfers during mobile retry',
-        description: `Transfer submission hit HTTP 500 under 15% packet loss / offline drop (${droppedCount} dropped packets).`,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
-        stack_trace: `HTTP 500 Internal Server Error at POST /api/transfers`,
-        trace_id: traceCtx.traceId,
-        traceparent: traceCtx.traceparent,
-        repro_curl: buildCurlRepro({
-          method: 'POST',
-          url: `${targetUrl}/api/transfers`,
-          headers: {
-            Authorization: 'Bearer <TOKEN>',
-            'Idempotency-Key': 'repro-subway-001',
-            traceparent: traceCtx.traceparent,
-          },
-          body: { recipient: 'Metro Clearing Ltd', amount_cents: 1000, currency: 'CAD' },
-        }),
-        repro_playwright: buildPlaywrightRepro({
-          targetUrl,
-          path: '/transfers',
-          selector: '#transfer-submit',
-          actionNote: 'Double-click #transfer-submit under 15% packet loss and verify zero 500 errors',
-        }),
-        screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
-      });
-    } else if (deducted > 1000 || createdTransferIds.size > 1) {
-      const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
-        selector: '#current-balance',
-        title: `Idempotency broken: ${createdTransferIds.size} transfers created (deducted ${deducted}c)`,
-        traceId: traceCtx.traceId,
-      });
-      steps.push({
-        persona: 'subway-tunnel',
-        step_name: 'double_click_idempotent_transfer',
-        status: 'failed',
-        duration_ms: Date.now() - t1,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
-        trace_id: traceCtx.traceId,
-        traceparent: traceCtx.traceparent,
-        detail: `Double-click created ${createdTransferIds.size} transfers and deducted ${deducted}c`,
-      });
-      defects.push({
-        persona: 'subway-tunnel',
-        category: 'idempotency',
-        severity: 'critical',
-        title: 'Duplicate balance deduction on double-clicked transfer with Idempotency-Key',
-        description: `Expected balance deduction of 1000 cents, but observed ${deducted} cents (${beforeBalance} -> ${afterData.balance_cents}). Idempotency-Key replay failed to deduplicate.`,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
-        stack_trace: `IdempotencyViolation: double-click deducted ${deducted}c instead of 1000c`,
-        trace_id: traceCtx.traceId,
-        traceparent: traceCtx.traceparent,
-        repro_curl: buildCurlRepro({
-          method: 'POST',
-          url: `${targetUrl}/api/transfers`,
-          headers: {
-            Authorization: 'Bearer <TOKEN>',
-            'Idempotency-Key': 'repro-idem-doubleclick',
-            traceparent: traceCtx.traceparent,
-          },
-          body: { recipient: 'Metro Clearing Ltd', amount_cents: 1000, currency: 'CAD' },
-        }),
-        repro_playwright: buildPlaywrightRepro({
-          targetUrl,
-          path: '/transfers',
-          selector: '#transfer-submit',
-          actionNote: 'Double-click #transfer-submit and assert balance drops by 1000 cents only once',
-        }),
-        screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
-      });
-    } else if (deducted !== 1000) {
-      const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
-        selector: '#transfer-status',
-        title: `Transfer failed to settle under mobile packet loss (deducted ${deducted}c)`,
-        traceId: traceCtx.traceId,
-      });
-      steps.push({
-        persona: 'subway-tunnel',
-        step_name: 'double_click_idempotent_transfer',
-        status: 'failed',
-        duration_ms: Date.now() - t1,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
-        trace_id: traceCtx.traceId,
-        traceparent: traceCtx.traceparent,
-        detail: `Expected single 1000c deduction, observed ${deducted}c (status=${statusText})`,
-      });
-      defects.push({
-        persona: 'subway-tunnel',
-        category: 'reliability',
-        severity: 'high',
-        title: 'Transfer did not complete cleanly under 15% mobile packet loss',
-        description: `Double-clicked 1000c transfer resulted in net deduction of ${deducted} cents (${beforeBalance} -> ${afterData.balance_cents}).`,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
-        stack_trace: `TransferUnsettled: deducted=${deducted}c expected=1000c`,
-        trace_id: traceCtx.traceId,
-        traceparent: traceCtx.traceparent,
-        repro_curl: buildCurlRepro({
-          method: 'POST',
-          url: `${targetUrl}/api/transfers`,
-          headers: {
-            Authorization: 'Bearer <TOKEN>',
-            'Idempotency-Key': 'repro-subway-001',
-            traceparent: traceCtx.traceparent,
-          },
-          body: { recipient: 'Metro Clearing Ltd', amount_cents: 1000, currency: 'CAD' },
-        }),
-        repro_playwright: buildPlaywrightRepro({
-          targetUrl,
-          path: '/transfers',
-          selector: '#transfer-submit',
-          actionNote: 'Submit transfer under 15% packet loss and verify retry settles for 1000 cents',
-        }),
-        screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
+        detail: failureDetails.join('; '),
       });
     } else {
       steps.push({
@@ -289,8 +309,8 @@ export async function runSubwayTunnelPersona(opts: {
         step_name: 'double_click_idempotent_transfer',
         status: 'passed',
         duration_ms: Date.now() - t1,
-        endpoint: '/api/transfers',
-        selector: '#transfer-submit',
+        endpoint: profile.routes.apiTransfers,
+        selector: profile.selectors.transferSubmit,
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         detail: `Balance deducted cleanly (${deducted}c) with packet_loss_drops=${droppedCount}`,
@@ -298,7 +318,8 @@ export async function runSubwayTunnelPersona(opts: {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const shotOk = await captureAnnotatedScreenshot(page, artifacts.screenshotAbs, {
+    const shot = screenshotPathForIndex(artifacts, defects.length);
+    const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
       title: `Subway-tunnel unhandled error: ${msg}`,
       traceId: traceCtx.traceId,
     });
@@ -307,7 +328,7 @@ export async function runSubwayTunnelPersona(opts: {
       step_name: 'subway_tunnel_execution',
       status: 'failed',
       duration_ms: Date.now() - bundle.startMs,
-      endpoint: '/transfers',
+      endpoint: profile.routes.transfers,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       detail: msg,
@@ -318,18 +339,18 @@ export async function runSubwayTunnelPersona(opts: {
       severity: 'high',
       title: 'Mobile packet-loss flow failed unexpectedly',
       description: msg,
-      endpoint: '/transfers',
-      selector: '#transfer-form',
+      endpoint: profile.routes.transfers,
+      selector: profile.selectors.transferForm,
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
-      repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}/transfers` }),
+      repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.transfers}` }),
       repro_playwright: buildPlaywrightRepro({
         targetUrl,
-        path: '/transfers',
-        actionNote: 'Emulate 15% packet loss + offline drop on /transfers',
+        path: profile.routes.transfers,
+        actionNote: `Emulate 15% packet loss + offline drop on ${profile.routes.transfers}`,
       }),
-      screenshot_path: shotOk ? artifacts.screenshotRel : undefined,
+      screenshot_path: shotOk ? shot.rel : undefined,
     });
   } finally {
     detachRoute?.();

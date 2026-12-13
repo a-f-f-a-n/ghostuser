@@ -14,10 +14,24 @@ export const WEB_VITALS_INIT_SCRIPT = `
     }).observe({ type: 'largest-contentful-paint', buffered: true });
   } catch {}
   try {
+    let sessionVal = 0;
+    let sessionStart = 0;
+    let prevTime = 0;
+    let maxCls = 0;
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         if (!entry.hadRecentInput) {
-          window.__ghostuserVitals.cls = Number((window.__ghostuserVitals.cls + entry.value).toFixed(4));
+          if (sessionVal > 0 && entry.startTime - prevTime < 1000 && entry.startTime - sessionStart < 5000) {
+            sessionVal += entry.value;
+          } else {
+            sessionStart = entry.startTime;
+            sessionVal = entry.value;
+          }
+          prevTime = entry.startTime;
+          if (sessionVal > maxCls) {
+            maxCls = sessionVal;
+          }
+          window.__ghostuserVitals.cls = Number(maxCls.toFixed(4));
         }
       }
     }).observe({ type: 'layout-shift', buffered: true });
@@ -25,7 +39,7 @@ export const WEB_VITALS_INIT_SCRIPT = `
   try {
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
-        if (entry.duration > window.__ghostuserVitals.inp_ms) {
+        if (entry.interactionId && entry.interactionId > 0 && entry.duration > window.__ghostuserVitals.inp_ms) {
           window.__ghostuserVitals.inp_ms = Math.round(entry.duration);
         }
       }
@@ -59,6 +73,9 @@ export async function inspectLayoutAndImages(page: Page): Promise<{
     );
     const brokenImages: string[] = [];
     for (const img of Array.from(document.querySelectorAll('img'))) {
+      if (img.loading === 'lazy' && img.getBoundingClientRect().top > window.innerHeight) {
+        continue;
+      }
       if (!img.complete || img.naturalWidth === 0) {
         brokenImages.push(img.getAttribute('src') || img.alt || 'img');
       }

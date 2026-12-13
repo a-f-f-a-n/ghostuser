@@ -53,6 +53,20 @@ export async function preparePersonaArtifacts(
   };
 }
 
+export function screenshotPathForIndex(
+  artifacts: PersonaArtifactPaths,
+  index: number,
+): { abs: string; rel: string } {
+  if (index <= 0) {
+    return { abs: artifacts.screenshotAbs, rel: artifacts.screenshotRel };
+  }
+  const suffix = `_failure_${index + 1}.png`;
+  return {
+    abs: artifacts.screenshotAbs.replace(/_failure\.png$/, suffix),
+    rel: artifacts.screenshotRel.replace(/_failure\.png$/, suffix),
+  };
+}
+
 export async function captureAnnotatedScreenshot(
   page: Page,
   screenshotAbs: string,
@@ -69,29 +83,40 @@ export async function captureAnnotatedScreenshot(
         document.body.appendChild(banner);
 
         if (selector) {
-          const target = document.querySelector(selector) as HTMLElement | null;
-          if (target) {
-            target.dataset.ghostuserPrevOutline = target.style.outline || '';
-            target.style.outline = '3px solid #EF4444';
-            target.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+          try {
+            const target = document.querySelector(selector) as HTMLElement | null;
+            if (target) {
+              target.dataset.ghostuserPrevOutline = target.style.outline || '';
+              target.style.outline = '3px solid #EF4444';
+              target.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+            }
+          } catch {
+            // Ignore invalid selector when annotating screenshot
           }
         }
       },
       { selector: opts.selector ?? '', title: opts.title, traceId: opts.traceId },
     );
     await page.screenshot({ path: screenshotAbs, fullPage: true });
-    await page.evaluate((selector) => {
-      document.getElementById('__ghostuser_annotation_banner')?.remove();
-      if (selector) {
-        const target = document.querySelector(selector) as HTMLElement | null;
-        if (target) {
-          target.style.outline = target.dataset.ghostuserPrevOutline || '';
-        }
-      }
-    }, opts.selector ?? '');
     return true;
   } catch {
     return false;
+  } finally {
+    await page
+      .evaluate((selector) => {
+        document.getElementById('__ghostuser_annotation_banner')?.remove();
+        if (selector) {
+          try {
+            const target = document.querySelector(selector) as HTMLElement | null;
+            if (target) {
+              target.style.outline = target.dataset.ghostuserPrevOutline || '';
+            }
+          } catch {
+            // Ignore invalid selector on cleanup
+          }
+        }
+      }, opts.selector ?? '')
+      .catch(() => {});
   }
 }
 

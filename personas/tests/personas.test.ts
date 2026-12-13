@@ -2,14 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { preparePersonaArtifacts } from '../src/artifacts';
+import { preparePersonaArtifacts, screenshotPathForIndex } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
-import { parseOrCreateTraceContext } from '../src/tracing';
+import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
 
 describe('GhostUser Personas Engine Unit Tests', () => {
-  it('generates and propagates valid W3C traceparent headers', () => {
+  it('generates and propagates valid W3C traceparent headers and rejects all-zero IDs', () => {
     const root = parseOrCreateTraceContext();
     expect(root.traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 
@@ -17,9 +17,14 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(child.traceId).toBe(root.traceId);
     expect(child.spanId).not.toBe(root.spanId);
     expect(child.traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+
+    expect(parseTraceparentExact('00-00000000000000000000000000000000-1111111111111111-01')).toBeNull();
+    expect(parseTraceparentExact('00-11111111111111111111111111111111-0000000000000000-01')).toBeNull();
+    const zeroParentFallback = parseOrCreateTraceContext('00-11111111111111111111111111111111-0000000000000000-01');
+    expect(zeroParentFallback.traceId).not.toBe('11111111111111111111111111111111');
   });
 
-  it('computes deterministic seeded packet loss and jitter bounds', () => {
+  it('computes deterministic seeded packet loss, jitter bounds, and handles seed 0', () => {
     const rng = createSeededRng(20261208);
     let drops = 0;
     const total = 200;
@@ -31,17 +36,51 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     }
     expect(drops).toBeGreaterThan(10);
     expect(drops).toBeLessThan(55);
+
+    const zeroA = createSeededRng(0);
+    const zeroB = createSeededRng(0);
+    for (let i = 0; i < 50; i++) {
+      const a = zeroA();
+      const b = zeroB();
+      expect(a).toBe(b);
+      expect(a).toBeGreaterThanOrEqual(0);
+      expect(a).toBeLessThan(1);
+    }
   });
 
-  it('builds minimal curl and Playwright repro snippets', () => {
+  it('builds safely quoted curl repros, redacts sensitive headers, and supports form POSTs', () => {
     const curl = buildCurlRepro({
       method: 'POST',
-      url: 'http://localhost:3000/api/transfers',
-      headers: { 'Idempotency-Key': 'abc' },
-      body: { recipient: 'Acme', amount_cents: 1000 },
+      url: "http://localhost:3000/api/transfers?note=it's",
+      headers: {
+        Authorization: 'Bearer super-secret-jwt-value',
+        Cookie: 'ns_session=raw-session-secret',
+        'X-API-Key': 'raw-api-key',
+        'X-CSRF-Token': 'raw-csrf-secret',
+        'Idempotency-Key': 'abc',
+      },
+      body: { recipient: "O'Connor Clearing", amount_cents: 1000 },
     });
-    expect(curl).toContain("curl -i -X POST 'http://localhost:3000/api/transfers'");
-    expect(curl).toContain("Idempotency-Key: abc");
+    expect(curl).toContain("'http://localhost:3000/api/transfers?note=it'\\''s'");
+    expect(curl).toContain('Authorization: Bearer <TOKEN>');
+    expect(curl).toContain('Cookie: <COOKIE>');
+    expect(curl).toContain('X-API-Key: <REDACTED>');
+    expect(curl).toContain('X-CSRF-Token: <REDACTED>');
+    expect(curl).not.toContain('super-secret-jwt-value');
+    expect(curl).not.toContain('raw-session-secret');
+    expect(curl).not.toContain('raw-api-key');
+    expect(curl).not.toContain('raw-csrf-secret');
+    expect(curl).toContain('Idempotency-Key: abc');
+    expect(curl).toContain("O'\\''Connor Clearing");
+
+    const formCurl = buildCurlRepro({
+      method: 'POST',
+      url: 'http://localhost:3000/profile',
+      headers: { Cookie: 'ns_session=<COOKIE>' },
+      form: { _csrf: 'stale', display_name: 'Alice Tremblay' },
+    });
+    expect(formCurl).toContain("-H 'Content-Type: application/x-www-form-urlencoded'");
+    expect(formCurl).toContain("_csrf=stale&display_name=Alice+Tremblay");
 
     const pw = buildPlaywrightRepro({
       targetUrl: 'http://localhost:3000',
@@ -53,7 +92,7 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(pw).toContain("page.locator('#transfer-submit').waitFor()");
   });
 
-  it('prepares sanitized artifact paths under runId folder', async () => {
+  it('prepares sanitized artifact paths and indexed screenshot paths', async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ghostuser-art-'));
     try {
       const paths = await preparePersonaArtifacts(tmp, 'run/2026:1', 'subway-tunnel');
@@ -61,6 +100,11 @@ describe('GhostUser Personas Engine Unit Tests', () => {
       expect(paths.harRel).toBe('run_2026_1/subway-tunnel.har');
       expect(paths.screenshotRel).toBe('run_2026_1/subway-tunnel_failure.png');
       expect(paths.replayRel).toBe('run_2026_1/subway-tunnel_replay.json');
+
+      expect(screenshotPathForIndex(paths, 0).rel).toBe('run_2026_1/subway-tunnel_failure.png');
+      expect(screenshotPathForIndex(paths, 1).rel).toBe('run_2026_1/subway-tunnel_failure_2.png');
+      expect(screenshotPathForIndex(paths, 2).rel).toBe('run_2026_1/subway-tunnel_failure_3.png');
+
       const stat = await fs.stat(paths.runDir);
       expect(stat.isDirectory()).toBe(true);
     } finally {
@@ -68,7 +112,7 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     }
   });
 
-  it('loads default and custom TargetProfile overrides', async () => {
+  it('loads valid TargetProfile overrides and rejects invalid structures', async () => {
     const def = loadTargetProfile();
     expect(def.routes.login).toBe('/login');
     expect(def.idor.crossTenantOrderId).toBe('ord-globex-1');
@@ -91,6 +135,15 @@ describe('GhostUser Personas Engine Unit Tests', () => {
       expect(custom.routes.dashboard).toBe('/dashboard');
       expect(custom.auth.email).toBe('qa@custom.test');
       expect(custom.idor.crossTenantOrderId).toBe('inv-other-99');
+
+      await fs.writeFile(profPath, JSON.stringify(['not-an-object']), 'utf8');
+      expect(() => loadTargetProfile(profPath)).toThrow(/root must be a JSON object/);
+
+      await fs.writeFile(profPath, JSON.stringify({ routes: null }), 'utf8');
+      expect(() => loadTargetProfile(profPath)).toThrow(/TargetProfile\.routes/);
+
+      await fs.writeFile(profPath, JSON.stringify({ testData: { transferAmountCents: 0 } }), 'utf8');
+      expect(() => loadTargetProfile(profPath)).toThrow(/transferAmountCents/);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

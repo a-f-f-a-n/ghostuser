@@ -1,4 +1,4 @@
-import type { Browser, BrowserContext, Page } from 'playwright';
+import type { Browser, BrowserContext, Page, Request } from 'playwright';
 import {
   type ConsoleRecord,
   preparePersonaArtifacts,
@@ -81,16 +81,25 @@ export async function createPersonaContext(opts: {
   const artifacts = await preparePersonaArtifacts(opts.artifactsDir, opts.runId, opts.persona);
   const profile = loadTargetProfile();
   const cleanTarget = opts.targetUrl.replace(/\/$/, '');
-  const viewport = opts.viewport ?? opts.replayManifest?.environment.viewport ?? { width: 1280, height: 800 };
-  const isMobile = opts.isMobile ?? opts.replayManifest?.environment.is_mobile ?? false;
-  const hasTouch = opts.hasTouch ?? opts.replayManifest?.environment.has_touch ?? false;
-  const timezoneId = opts.timezoneId ?? opts.replayManifest?.environment.timezone_id ?? profile.locale.timezone;
-  const mode = opts.mode ?? opts.replayManifest?.environment.mode ?? 'full';
-  const envSeed = process.env.GHOSTUSER_SEED ? Number(process.env.GHOSTUSER_SEED) : undefined;
-  const seed =
-    opts.seed ??
-    opts.replayManifest?.random_seed ??
-    (envSeed && Number.isFinite(envSeed) ? envSeed >>> 0 : (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+  const replayEnv = opts.replayManifest?.environment;
+  const viewport = replayEnv?.viewport ?? opts.viewport ?? { width: 1280, height: 800 };
+  const isMobile = replayEnv?.is_mobile ?? opts.isMobile ?? false;
+  const hasTouch = replayEnv?.has_touch ?? opts.hasTouch ?? false;
+  const timezoneId = replayEnv?.timezone_id ?? opts.timezoneId ?? profile.locale.timezone;
+  const mode = replayEnv?.mode ?? opts.mode ?? 'full';
+
+  const rawEnvSeed = process.env.GHOSTUSER_SEED?.trim();
+  const envSeed = rawEnvSeed ? Number(rawEnvSeed) : undefined;
+  let seed: number;
+  if (typeof opts.seed === 'number' && Number.isFinite(opts.seed)) {
+    seed = opts.seed >>> 0;
+  } else if (typeof opts.replayManifest?.random_seed === 'number' && Number.isFinite(opts.replayManifest.random_seed)) {
+    seed = opts.replayManifest.random_seed >>> 0;
+  } else if (envSeed !== undefined && Number.isFinite(envSeed)) {
+    seed = envSeed >>> 0;
+  } else {
+    seed = (Date.now() ^ Math.floor(Math.random() * 0x100000000)) >>> 0;
+  }
   const startMs = Date.now();
 
   const context = await opts.browser.newContext({
@@ -104,14 +113,21 @@ export async function createPersonaContext(opts: {
     },
   });
 
-  await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
-  await context.addInitScript(WEB_VITALS_INIT_SCRIPT);
+  let page: Page;
+  try {
+    await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
+    await context.addInitScript(WEB_VITALS_INIT_SCRIPT);
+    page = await context.newPage();
+  } catch (err) {
+    await context.close().catch(() => {});
+    throw err;
+  }
 
-  const page = await context.newPage();
   const consoleRecords: ConsoleRecord[] = [];
   const failedAssetUrls: string[] = [];
   const faultSchedule: FaultScheduleEntry[] = [];
   const requestTimings: RequestTimingEntry[] = [];
+  const responseStatusByReq = new WeakMap<Request, number>();
   let reqSeq = 0;
 
   page.on('console', (msg) => {
@@ -132,34 +148,9 @@ export async function createPersonaContext(opts: {
     });
   });
 
-  page.on('requestfinished', async (req) => {
-    const t = req.timing();
-    const res = await req.response().catch(() => null);
-    requestTimings.push({
-      seq: reqSeq++,
-      method: req.method(),
-      url: req.url(),
-      resource_type: req.resourceType(),
-      start_offset_ms: Math.max(0, Date.now() - startMs),
-      duration_ms: t.responseEnd > 0 ? Math.round(t.responseEnd) : 0,
-      status: res ? res.status() : 0,
-    });
-  });
-
-  page.on('requestfailed', (req) => {
-    requestTimings.push({
-      seq: reqSeq++,
-      method: req.method(),
-      url: req.url(),
-      resource_type: req.resourceType(),
-      start_offset_ms: Math.max(0, Date.now() - startMs),
-      duration_ms: 0,
-      status: 0,
-    });
-  });
-
   page.on('response', (res) => {
     const req = res.request();
+    responseStatusByReq.set(req, res.status());
     const rType = req.resourceType();
     if (
       res.status() >= 400 &&
@@ -167,6 +158,34 @@ export async function createPersonaContext(opts: {
     ) {
       failedAssetUrls.push(`${res.status()} ${res.url()}`);
     }
+  });
+
+  page.on('requestfinished', (req) => {
+    const t = req.timing();
+    const startOffset = t.startTime > 0 ? Math.max(0, Math.round(t.startTime - startMs)) : Math.max(0, Date.now() - startMs);
+    requestTimings.push({
+      seq: reqSeq++,
+      method: req.method(),
+      url: req.url(),
+      resource_type: req.resourceType(),
+      start_offset_ms: startOffset,
+      duration_ms: t.responseEnd > 0 ? Math.round(t.responseEnd) : 0,
+      status: responseStatusByReq.get(req) ?? 0,
+    });
+  });
+
+  page.on('requestfailed', (req) => {
+    const t = req.timing();
+    const startOffset = t.startTime > 0 ? Math.max(0, Math.round(t.startTime - startMs)) : Math.max(0, Date.now() - startMs);
+    requestTimings.push({
+      seq: reqSeq++,
+      method: req.method(),
+      url: req.url(),
+      resource_type: req.resourceType(),
+      start_offset_ms: startOffset,
+      duration_ms: 0,
+      status: 0,
+    });
   });
 
   // Best-effort capture of target application version & initial chaos flags
@@ -242,15 +261,21 @@ export async function loginAsAlice(bundle: PersonaContextBundle): Promise<{
     data: { email: profile.auth.email, password: profile.auth.password },
     headers: { traceparent: bundle.traceCtx.traceparent },
   });
+  if (!authRes.ok()) {
+    throw new Error(`API login failed (${authRes.status()}): ${await authRes.text().catch(() => '')}`);
+  }
   const authJson = (await authRes.json()) as {
-    token: string;
-    csrf_token: string;
-    user: { balance_cents: number };
+    token?: string;
+    csrf_token?: string;
+    user?: { balance_cents?: number };
   };
+  if (!authJson.token || typeof authJson.user?.balance_cents !== 'number') {
+    throw new Error('Malformed API login response: missing token or user.balance_cents');
+  }
   bundle.initialState.initialBalanceCents = authJson.user.balance_cents;
   return {
     token: authJson.token,
-    csrfToken: authJson.csrf_token,
+    csrfToken: authJson.csrf_token ?? '',
     initialBalanceCents: authJson.user.balance_cents,
   };
 }
@@ -268,25 +293,35 @@ export async function finalizePersonaContext(
     }
   }
 
-  await writeConsoleLog(bundle.artifacts.consoleAbs, bundle.consoleRecords);
+  let consoleOk = false;
+  try {
+    await writeConsoleLog(bundle.artifacts.consoleAbs, bundle.consoleRecords);
+    consoleOk = true;
+  } catch {
+    // Non-fatal; continue tearing down trace and context
+  }
 
+  let traceZipOk = false;
   try {
     await bundle.context.tracing.stop({ path: bundle.artifacts.traceZipAbs });
+    traceZipOk = true;
   } catch {
     // Best-effort trace save
   }
 
+  let harOk = false;
   try {
     await bundle.context.close();
+    harOk = true;
   } catch {
     // Best-effort context close (flushes HAR file)
   }
 
-  const hasScreenshot = bundle.defects.some((d) => Boolean(d.screenshot_path));
+  const firstScreenshot = bundle.defects.find((d) => Boolean(d.screenshot_path))?.screenshot_path;
   for (const defect of bundle.defects) {
-    defect.trace_zip_path = bundle.artifacts.traceZipRel;
-    defect.har_path = bundle.artifacts.harRel;
-    defect.console_log_path = bundle.artifacts.consoleRel;
+    if (traceZipOk) defect.trace_zip_path = bundle.artifacts.traceZipRel;
+    if (harOk) defect.har_path = bundle.artifacts.harRel;
+    if (consoleOk) defect.console_log_path = bundle.artifacts.consoleRel;
   }
 
   let replayPath: string | undefined;
@@ -328,14 +363,14 @@ export async function finalizePersonaContext(
         ...bundle.envMeta,
       },
       artifacts: {
-        trace_zip_path: bundle.artifacts.traceZipRel,
-        har_path: bundle.artifacts.harRel,
-        screenshot_path: hasScreenshot ? bundle.artifacts.screenshotRel : undefined,
-        console_log_path: bundle.artifacts.consoleRel,
+        trace_zip_path: traceZipOk ? bundle.artifacts.traceZipRel : undefined,
+        har_path: harOk ? bundle.artifacts.harRel : undefined,
+        screenshot_path: firstScreenshot,
+        console_log_path: consoleOk ? bundle.artifacts.consoleRel : undefined,
       },
       created_at: new Date().toISOString(),
     };
-    await writeReplayManifest(bundle.artifacts.replayAbs, manifest);
+    await writeReplayManifest(bundle.artifacts.replayAbs, manifest).catch(() => {});
     replayPath = bundle.artifacts.replayRel;
   }
 
@@ -350,10 +385,10 @@ export async function finalizePersonaContext(
     vitals,
     console_errors: bundle.consoleRecords.length,
     broken_assets: opts.brokenAssets ?? bundle.failedAssetUrls.length,
-    trace_zip_path: bundle.artifacts.traceZipRel,
-    har_path: bundle.artifacts.harRel,
-    screenshot_path: hasScreenshot ? bundle.artifacts.screenshotRel : undefined,
-    console_log_path: bundle.artifacts.consoleRel,
+    trace_zip_path: traceZipOk ? bundle.artifacts.traceZipRel : undefined,
+    har_path: harOk ? bundle.artifacts.harRel : undefined,
+    screenshot_path: firstScreenshot,
+    console_log_path: consoleOk ? bundle.artifacts.consoleRel : undefined,
     replay_path: replayPath,
   };
 }
