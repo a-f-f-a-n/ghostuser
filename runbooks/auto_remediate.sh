@@ -8,6 +8,7 @@ TARGET_CONTAINER="${TARGET_CONTAINER:-ghostuser-demo-target-1}"
 FAILURE_THRESHOLD="${FAILURE_THRESHOLD:-3}"
 WEBHOOK_URL="${WEBHOOK_URL:-${CONTROL_PLANE_URL}/api/v1/webhook/test-receiver}"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:-ghostuser-sre-webhook-secret-2026}"
+CONTROL_PLANE_API_KEY="${CONTROL_PLANE_API_KEY:-}"
 ROLLBACK_IMAGE="${ROLLBACK_IMAGE:-}"
 
 DRY_RUN=false
@@ -16,8 +17,17 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
     --reset-demo-chaos) RESET_DEMO_CHAOS=true ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
   esac
 done
+
+CURL_AUTH_ARGS=()
+if [ -n "${CONTROL_PLANE_API_KEY}" ]; then
+  CURL_AUTH_ARGS+=(-H "X-API-Key: ${CONTROL_PLANE_API_KEY}")
+fi
 
 PYTHON_BIN="python3"
 if [ -x "${SCRIPT_DIR}/../api-suite/.venv/bin/python" ]; then
@@ -29,7 +39,7 @@ if [ "${DRY_RUN}" = "true" ]; then
   CONSECUTIVE="${FAILURE_THRESHOLD}"
   TRACE_ID="dry-run-trace-0000"
 else
-  STATUS_JSON="$(curl -fsS --max-time 5 "${CONTROL_PLANE_URL}/api/v1/canary/status")"
+  STATUS_JSON="$(curl -fsS --max-time 5 "${CURL_AUTH_ARGS[@]}" "${CONTROL_PLANE_URL}/api/v1/canary/status")"
   CONSECUTIVE="$("${PYTHON_BIN}" -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('consecutive_failures', 0))" <<< "${STATUS_JSON}")"
   TRACE_ID="$("${PYTHON_BIN}" -c "import json,sys; d=json.loads(sys.stdin.read()); print(d.get('last_trace_id', ''))" <<< "${STATUS_JSON}")"
 fi
@@ -50,7 +60,6 @@ echo "[auto_remediate] Diagnostics bundle saved: ${BUNDLE_DIR}"
 echo "[auto_remediate] Sending signed incident webhook alert..."
 ALERT_ARGS=(
   --url "${WEBHOOK_URL}"
-  --secret "${WEBHOOK_SECRET}"
   --event "sre_remediation_triggered"
   --severity "critical"
   --summary "Canary threshold breached (${CONSECUTIVE} consecutive failures); executing remediation"
@@ -60,8 +69,11 @@ ALERT_ARGS=(
 )
 if [ "${DRY_RUN}" = "true" ]; then
   ALERT_ARGS+=(--dry-run)
+  WEBHOOK_SECRET="${WEBHOOK_SECRET}" "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" "${ALERT_ARGS[@]}"
+else
+  WEBHOOK_SECRET="${WEBHOOK_SECRET}" "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" "${ALERT_ARGS[@]}" \
+    || echo "[auto_remediate] Warning: webhook alert delivery failed" >&2
 fi
-"${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" "${ALERT_ARGS[@]}"
 
 ACTION="container_restart"
 if [ "${DRY_RUN}" = "true" ]; then
@@ -71,14 +83,36 @@ else
   if [ -n "${ROLLBACK_IMAGE}" ]; then
     ACTION="container_rollback:${ROLLBACK_IMAGE}"
     echo "[auto_remediate] Rolling back ${TARGET_CONTAINER} to ${ROLLBACK_IMAGE}..."
-    NET_NAME="$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "${TARGET_CONTAINER}" 2>/dev/null || true)"
+    docker image inspect "${ROLLBACK_IMAGE}" >/dev/null 2>&1 || docker pull "${ROLLBACK_IMAGE}"
+    mapfile -t NET_NAMES < <(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "${TARGET_CONTAINER}" 2>/dev/null || true)
     docker stop "${TARGET_CONTAINER}" || true
     docker rm "${TARGET_CONTAINER}" || true
-    RUN_ARGS=(-d --name "${TARGET_CONTAINER}" --restart unless-stopped -p 3000:3000)
-    if [ -n "${NET_NAME}" ]; then
-      RUN_ARGS+=(--network "${NET_NAME}" --network-alias demo-target)
+    RUN_ARGS=(
+      -d --name "${TARGET_CONTAINER}" --restart unless-stopped
+      -p "${GHOSTUSER_BIND_ADDR:-127.0.0.1}:3000:3000"
+      -e PORT=3000
+      -e OTEL_SERVICE_NAME=demo-target
+      -e "OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}"
+    )
+    FIRST_NET=""
+    EXTRA_NETS=()
+    for net in "${NET_NAMES[@]}"; do
+      if [ -z "${net}" ]; then
+        continue
+      fi
+      if [ -z "${FIRST_NET}" ]; then
+        FIRST_NET="${net}"
+      else
+        EXTRA_NETS+=("${net}")
+      fi
+    done
+    if [ -n "${FIRST_NET}" ]; then
+      RUN_ARGS+=(--network "${FIRST_NET}" --network-alias demo-target)
     fi
     docker run "${RUN_ARGS[@]}" "${ROLLBACK_IMAGE}"
+    for extra_net in "${EXTRA_NETS[@]}"; do
+      docker network connect "${extra_net}" "${TARGET_CONTAINER}" || true
+    done
   else
     echo "[auto_remediate] Restarting container ${TARGET_CONTAINER}..."
     docker restart "${TARGET_CONTAINER}"
@@ -94,11 +128,12 @@ else
 
   if [ "${RESET_DEMO_CHAOS}" = "true" ]; then
     echo "[auto_remediate] Resetting demo-target chaos flags for verified recovery demo..."
-    curl -fsS -X POST "${CONTROL_PLANE_URL}/api/v1/chaos/reset" >/dev/null || true
+    curl -fsS -X POST "${CURL_AUTH_ARGS[@]}" "${CONTROL_PLANE_URL}/api/v1/chaos/reset" >/dev/null || true
   fi
 
   echo "[auto_remediate] Verifying recovery via Control Plane canary probe..."
-  if "${PYTHON_BIN}" "${SCRIPT_DIR}/verify_recovery.py" --control-plane "${CONTROL_PLANE_URL}" --attempts 2 --delay 2; then
+  if CONTROL_PLANE_API_KEY="${CONTROL_PLANE_API_KEY}" "${PYTHON_BIN}" "${SCRIPT_DIR}/verify_recovery.py" \
+    --control-plane "${CONTROL_PLANE_URL}" --attempts 2 --delay 2; then
     RECOVERY_OK="true"
   else
     RECOVERY_OK="false"
@@ -111,24 +146,26 @@ else
 
   REM_PAYLOAD="$("${PYTHON_BIN}" -c 'import json, sys; print(json.dumps({"trigger": sys.argv[1], "action": sys.argv[2], "outcome": sys.argv[3], "detail": sys.argv[4], "trace_id": sys.argv[5]}))' \
     "canary_consecutive_failures_${CONSECUTIVE}" "${ACTION}" "${OUTCOME}" "Diagnostics=${BUNDLE_DIR}" "${TRACE_ID}")"
-  curl -fsS -X POST "${CONTROL_PLANE_URL}/api/v1/remediations" \
+  curl -fsS -X POST "${CURL_AUTH_ARGS[@]}" "${CONTROL_PLANE_URL}/api/v1/remediations" \
     -H "Content-Type: application/json" \
     -d "${REM_PAYLOAD}" >/dev/null || true
 
   if [ "${RECOVERY_OK}" = "true" ]; then
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \
-      --url "${WEBHOOK_URL}" --secret "${WEBHOOK_SECRET}" \
+    WEBHOOK_SECRET="${WEBHOOK_SECRET}" "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \
+      --url "${WEBHOOK_URL}" \
       --event "sre_remediation_recovered" --severity "info" \
       --summary "Target ${TARGET_CONTAINER} restarted and verified healthy via canary probe" \
-      --trace-id "${TRACE_ID}" --failures "0" --bundle "${BUNDLE_DIR}"
+      --trace-id "${TRACE_ID}" --failures "0" --bundle "${BUNDLE_DIR}" \
+      || echo "[auto_remediate] Warning: webhook alert delivery failed" >&2
     echo "[auto_remediate] Remediation succeeded and verified healthy."
     exit 0
   else
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \
-      --url "${WEBHOOK_URL}" --secret "${WEBHOOK_SECRET}" \
+    WEBHOOK_SECRET="${WEBHOOK_SECRET}" "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \
+      --url "${WEBHOOK_URL}" \
       --event "sre_remediation_escalated" --severity "critical" \
       --summary "Target ${TARGET_CONTAINER} still failing canary probe after ${ACTION}; escalating to on-call" \
-      --trace-id "${TRACE_ID}" --failures "${CONSECUTIVE}" --bundle "${BUNDLE_DIR}"
+      --trace-id "${TRACE_ID}" --failures "${CONSECUTIVE}" --bundle "${BUNDLE_DIR}" \
+      || echo "[auto_remediate] Warning: webhook alert delivery failed" >&2
     echo "[auto_remediate] Remediation did not restore canary health; escalated."
     exit 1
   fi

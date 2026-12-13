@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   lint-and-unit-tests:
@@ -21,6 +20,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+          cache-dependency-path: control-plane/go.sum
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -65,7 +65,7 @@ jobs:
       - name: Test SRE runbooks (Bash + Python)
         run: |
           bash -n runbooks/*.sh
-          uv run --project api-suite pytest -v runbooks/tests
+          uv run --project api-suite --extra dev pytest -v runbooks/tests
 
       - name: Test Java JUnit 5 Contract Suite
         run: mvn -f java-contract-tests/pom.xml -B test
@@ -84,12 +84,16 @@ jobs:
     name: GhostUser PR Preview Regression Gate
     needs: lint-and-unit-tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+          cache-dependency-path: control-plane/go.sum
 
       - uses: actions/setup-node@v4
         with:
@@ -195,25 +199,29 @@ jobs:
             if (!fs.existsSync(path)) return;
             const body = fs.readFileSync(path, 'utf8');
             const marker = '<!-- ghostuser-pr-gate -->';
-            const comments = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              per_page: 100
-            });
-            const existing = comments.data.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body
-              });
-            } else {
-              await github.rest.issues.createComment({
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: context.issue.number,
-                body
+                per_page: 100
               });
+              const existing = comments.find(c => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  body
+                });
+              }
+            } catch (err) {
+              core.warning(`Skipping PR comment (likely read-only fork token): ${err.message}`);
             }

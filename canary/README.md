@@ -12,4 +12,4 @@ The `ghostuser canary` subcommand runs a continuous, lightweight synthetic SRE p
 ```bash
 ghostuser canary
 ```
-Or via Docker Compose (`canary` service in `docker-compose.yml`).
+Or via Docker Compose (`canary` service in `docker-compose.yml`). When `CONTROL_PLANE_API_KEY` is configured on the Control Plane, set the same `CONTROL_PLANE_API_KEY` env var on the canary daemon so probe triggers include the `X-API-Key` header.

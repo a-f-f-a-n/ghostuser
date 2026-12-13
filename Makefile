@@ -19,14 +19,14 @@ test-ts:
 	cd personas && npm run typecheck && npm test
 
 test-py:
-	cd api-suite && uv run ruff check . && uv run pytest -v
+	cd api-suite && uv run --extra dev ruff check . && uv run --extra dev pytest -v
 
 test-java:
 	mvn -f java-contract-tests/pom.xml -B test
 
 test-runbooks:
 	bash -n runbooks/*.sh
-	uv run --project api-suite pytest -v runbooks/tests
+	uv run --project api-suite --extra dev pytest -v runbooks/tests
 
 test-go:
 	cd control-plane && npm run css && templ generate && go vet ./... && go test -race ./...

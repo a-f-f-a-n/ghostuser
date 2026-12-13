@@ -40,7 +40,7 @@ flowchart LR
 | [`personas/`](personas/) | TypeScript + Playwright `1.65.2` + `@axe-core/playwright` | 5 autonomous behavioral chaos personas capturing `.zip` traces, `.har` logs, console JSON, and annotated screenshots |
 | [`api-suite/`](api-suite/) | Python 3.13 + `uv` + `schemathesis` 4.x + `httpx` | Stateful OpenAPI property-based fuzzing + `401/403/429` security + parallel `Idempotency-Key` & race checks |
 | [`java-contract-tests/`](java-contract-tests/) | Java 21 + Maven + JUnit 5 | Strict OpenAPI type/enum, W3C `traceparent`, IDOR, optimistic lock (`409`), and idempotency contract verification |
-| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`) with SHA-256 fingerprinting, baseline diffing, and live triage UI |
+| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`) with SHA-256 fingerprinting, baseline diffing, and live triage UI |
 | [`canary/`](canary/) | Go `ghostuser canary` | Scheduled synthetic SRE canary daemon triggering 60s probes and HMAC-SHA256 webhook alerts |
 | [`runbooks/`](runbooks/) | Bash + Python | Diagnostics capture, HMAC-SHA256 signed webhook alerts, container restart/rollback, and recovery verification |
 | [`observability/`](observability/) | OpenTelemetry Collector + Jaeger + Prometheus + Grafana | Pre-wired distributed tracing, alert rules, and auto-provisioned `GhostUser Synthetic SRE` dashboard |
@@ -74,7 +74,7 @@ Once healthy (`docker compose ps`), open:
 1. **`subway-tunnel`**: 390x844 mobile viewport + CDP 3G throttling + seeded 15% packet loss & up to 2s latency jitter + mid-flight offline/online drops + double-click on transfer submit + browser Back/Refresh mid-mutation. Verifies `Idempotency-Key` protection and zero `500` errors.
 2. **`keyboard-a11y`**: Navigates strictly via `Tab`/`Shift+Tab`/`Enter`/`Escape`, detects keyboard focus traps (`WCAG 2.1.2`), and runs `@axe-core/playwright` (`wcag2a`, `wcag2aa`, `wcag21aa`) checks.
 3. **`boundary-safety`**: Tests multi-byte Unicode/emoji/RTL (`مرحبا 🚀 こんにちは 👨‍👩‍👧‍👦`), Canadian DST edge cases (`America/Toronto`), 20KB oversized payloads, expired session cookies, stale CSRF tokens (`403`), and safe non-destructive XSS/SQLi probes.
-4. **`race-auth`**: Launches parallel isolated browser contexts executing simultaneous conflicting writes (`POST /api/transfers` double-spend + conflicting `PATCH /api/orders/:id` optimistic lock checks) and cross-tenant IDOR access (`ord-globex-1` as Acme user -> expects `403`).
+4. **`race-auth`**: Launches parallel isolated browser contexts executing simultaneous conflicting writes (`POST /api/transfers` double-spend + conflicting `PATCH /api/orders/:id` optimistic lock checks) and cross-tenant IDOR access (`ord-globex-1` as Acme user -> expects `403`/`404`).
 5. **`visual-stability`**: Measures Core Web Vitals (**LCP, CLS, INP**), detects broken `<img>` / `404` assets, checks horizontal layout overflow at `360px` and `1440px`, and flags uncaught `console.error` & unhandled promise rejections.
 
 ---
@@ -82,11 +82,12 @@ Once healthy (`docker compose ps`), open:
 ## PR Regression Gate Rules (`ghostuser gate`)
 
 A PR run is compared against the golden `main` baseline and **blocked (`exit 1`)** if any of the following occur:
-- Any new functional, security, idempotency, concurrency, or reliability defect fingerprint not present in baseline.
+- Any new functional, security, idempotency, concurrency, or reliability defect fingerprint not present in baseline, or any failed persona/API step even without attached defects.
 - Any OpenAPI `schema_drift` violation (`ghostuser_api_schema_drift_total > 0`).
 - Any new `critical` or `high` accessibility violation.
-- `> 25%` p95 step latency regression compared to `main` baseline.
-- `> 25%` Core Web Vitals regression or threshold breach (`CLS > 0.10` or `LCP > 2500ms`).
+- `> 25%` **and** `> 200ms` p95 step latency regression compared to `main` baseline.
+- `> 25%` Core Web Vitals regression or threshold breach (`CLS > 0.10`, zero-baseline `CLS > 0.05`, `LCP > 2500ms`, or `INP > 200ms`).
+- Any browser console errors regression (`console_errors > 0` when baseline is 0 or increased over baseline).
 
 ---
 
@@ -116,9 +117,9 @@ make test
 Runs all unit & contract test suites:
 - `demo-target`: `npm run typecheck && npm test`
 - `personas`: `npm run typecheck && npm test`
-- `api-suite`: `uv run ruff check . && uv run pytest -v`
+- `api-suite`: `uv run --extra dev ruff check . && uv run --extra dev pytest -v`
 - `java-contract-tests`: `mvn -f java-contract-tests/pom.xml -B test` (also accepts `GHOSTUSER_TARGET_URL=http://localhost:3000`)
-- `runbooks`: `bash -n runbooks/*.sh && uv run --project api-suite pytest -v runbooks/tests`
+- `runbooks`: `bash -n runbooks/*.sh && uv run --project api-suite --extra dev pytest -v runbooks/tests`
 - `control-plane`: `npm run css && templ generate && go vet ./... && go test -race ./...`
 
 ---
