@@ -37,11 +37,37 @@ class TargetLocale:
 
 
 @dataclass
+class TargetTestData:
+    transfer_recipient: str = "Metro Clearing Ltd"
+    transfer_amount_cents: int = 1000
+
+
+@dataclass
 class TargetProfile:
     routes: TargetRoutes = field(default_factory=TargetRoutes)
     auth: TargetAuth = field(default_factory=TargetAuth)
     idor: TargetIdor = field(default_factory=TargetIdor)
     locale: TargetLocale = field(default_factory=TargetLocale)
+    test_data: TargetTestData = field(default_factory=TargetTestData)
+
+
+def _require_section(raw: dict[str, object], key: str) -> dict[str, object]:
+    if key not in raw:
+        return {}
+    val = raw[key]
+    if not isinstance(val, dict):
+        raise ValueError(f"Invalid TargetProfile.{key}: expected JSON object")
+    return val
+
+
+def _get_str(section: dict[str, object], keys: tuple[str, ...], default: str, path: str) -> str:
+    for k in keys:
+        if k in section:
+            val = section[k]
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"Invalid TargetProfile.{path}: expected non-empty string")
+            return val
+    return default
 
 
 def load_target_profile(profile_path: str | None = None) -> TargetProfile:
@@ -50,35 +76,60 @@ def load_target_profile(profile_path: str | None = None) -> TargetProfile:
         return TargetProfile()
     with open(path, encoding="utf-8") as fh:
         raw = json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid TargetProfile: root must be a JSON object")
 
-    routes_raw = raw.get("routes", {})
-    auth_raw = raw.get("auth", {})
-    idor_raw = raw.get("idor", {})
-    locale_raw = raw.get("locale", {})
+    routes_raw = _require_section(raw, "routes")
+    auth_raw = _require_section(raw, "auth")
+    idor_raw = _require_section(raw, "idor")
+    locale_raw = _require_section(raw, "locale")
+    test_data_raw = _require_section(raw, "testData")
 
     routes = TargetRoutes(
-        login=routes_raw.get("login", TargetRoutes.login),
-        dashboard=routes_raw.get("dashboard", TargetRoutes.dashboard),
-        orders=routes_raw.get("orders", TargetRoutes.orders),
-        transfers=routes_raw.get("transfers", TargetRoutes.transfers),
-        profile=routes_raw.get("profile", TargetRoutes.profile),
-        api_login=routes_raw.get("apiLogin", routes_raw.get("api_login", TargetRoutes.api_login)),
-        api_orders=routes_raw.get("apiOrders", routes_raw.get("api_orders", TargetRoutes.api_orders)),
-        api_transfers=routes_raw.get("apiTransfers", routes_raw.get("api_transfers", TargetRoutes.api_transfers)),
-        openapi=routes_raw.get("openapi", TargetRoutes.openapi),
+        login=_get_str(routes_raw, ("login",), TargetRoutes.login, "routes.login"),
+        dashboard=_get_str(routes_raw, ("dashboard",), TargetRoutes.dashboard, "routes.dashboard"),
+        orders=_get_str(routes_raw, ("orders",), TargetRoutes.orders, "routes.orders"),
+        transfers=_get_str(routes_raw, ("transfers",), TargetRoutes.transfers, "routes.transfers"),
+        profile=_get_str(routes_raw, ("profile",), TargetRoutes.profile, "routes.profile"),
+        api_login=_get_str(routes_raw, ("apiLogin", "api_login"), TargetRoutes.api_login, "routes.apiLogin"),
+        api_orders=_get_str(routes_raw, ("apiOrders", "api_orders"), TargetRoutes.api_orders, "routes.apiOrders"),
+        api_transfers=_get_str(
+            routes_raw, ("apiTransfers", "api_transfers"), TargetRoutes.api_transfers, "routes.apiTransfers"
+        ),
+        openapi=_get_str(routes_raw, ("openapi",), TargetRoutes.openapi, "routes.openapi"),
     )
     auth = TargetAuth(
-        email=auth_raw.get("email", TargetAuth.email),
-        password=auth_raw.get("password", TargetAuth.password),
+        email=_get_str(auth_raw, ("email",), TargetAuth.email, "auth.email"),
+        password=_get_str(auth_raw, ("password",), TargetAuth.password, "auth.password"),
     )
     idor = TargetIdor(
-        cross_tenant_order_id=idor_raw.get(
-            "crossTenantOrderId", idor_raw.get("cross_tenant_order_id", TargetIdor.cross_tenant_order_id)
+        cross_tenant_order_id=_get_str(
+            idor_raw,
+            ("crossTenantOrderId", "cross_tenant_order_id"),
+            TargetIdor.cross_tenant_order_id,
+            "idor.crossTenantOrderId",
         ),
-        own_order_id=idor_raw.get("ownOrderId", idor_raw.get("own_order_id", TargetIdor.own_order_id)),
+        own_order_id=_get_str(
+            idor_raw, ("ownOrderId", "own_order_id"), TargetIdor.own_order_id, "idor.ownOrderId"
+        ),
     )
     locale = TargetLocale(
-        currency=locale_raw.get("currency", TargetLocale.currency),
-        timezone=locale_raw.get("timezone", TargetLocale.timezone),
+        currency=_get_str(locale_raw, ("currency",), TargetLocale.currency, "locale.currency"),
+        timezone=_get_str(locale_raw, ("timezone",), TargetLocale.timezone, "locale.timezone"),
     )
-    return TargetProfile(routes=routes, auth=auth, idor=idor, locale=locale)
+    recipient = _get_str(
+        test_data_raw,
+        ("transferRecipient", "transfer_recipient"),
+        TargetTestData.transfer_recipient,
+        "testData.transferRecipient",
+    )
+    amt = TargetTestData.transfer_amount_cents
+    for k in ("transferAmountCents", "transfer_amount_cents"):
+        if k in test_data_raw:
+            raw_amt = test_data_raw[k]
+            if isinstance(raw_amt, bool) or not isinstance(raw_amt, int) or raw_amt <= 0:
+                raise ValueError("Invalid TargetProfile.testData.transferAmountCents: expected positive integer")
+            amt = raw_amt
+            break
+    test_data = TargetTestData(transfer_recipient=recipient, transfer_amount_cents=amt)
+    return TargetProfile(routes=routes, auth=auth, idor=idor, locale=locale, test_data=test_data)

@@ -15,18 +15,42 @@ def test_traceparent_generation_and_propagation() -> None:
     assert child.trace_id == root.trace_id
     assert child.span_id != root.span_id
 
+    zero_parent = parse_or_create_trace_context(f"00-{'a' * 32}-{'0' * 16}-01")
+    assert zero_parent.trace_id != "a" * 32
 
-def test_curl_repro_redacts_long_bearer_token() -> None:
+
+def test_curl_repro_redacts_and_shell_quotes() -> None:
     cmd = build_curl_repro(
         "POST",
-        "http://localhost:3000/api/orders",
-        headers={"Authorization": "Bearer ns_super_secret_token_1234567890", "Idempotency-Key": "k1"},
-        body={"title": "Order", "amount_cents": 100},
+        "http://localhost:3000/api/orders?note=it's",
+        headers={
+            "Authorization": "Bearer ns_super_secret_token_1234567890",
+            "X-API-Key": "short",
+            "X-CSRF-Token": "csrf123",
+            "Cookie": "ns_session=abc",
+            "Idempotency-Key": "k1",
+        },
+        body={"title": "O'Connor Order", "amount_cents": 100},
     )
     assert "Bearer <TOKEN>" in cmd
     assert "ns_super_secret" not in cmd
+    assert "X-API-Key: <REDACTED>" in cmd
+    assert "X-CSRF-Token: <REDACTED>" in cmd
+    assert "Cookie: <COOKIE>" in cmd
+    assert "csrf123" not in cmd
+    assert "ns_session=abc" not in cmd
     assert "Idempotency-Key: k1" in cmd
     assert '"amount_cents": 100' in cmd
+    assert "it'\"'\"'s" in cmd
+    assert "O'\"'\"'Connor" in cmd
+
+    short_bearer = build_curl_repro(
+        "GET",
+        "http://localhost:3000/api/orders",
+        headers={"Authorization": "Bearer tiny"},
+    )
+    assert "Bearer <TOKEN>" in short_bearer
+    assert "tiny" not in short_bearer
 
 
 def test_api_suite_response_model_serialization() -> None:
@@ -43,7 +67,9 @@ def test_api_suite_response_model_serialization() -> None:
     assert data["status"] == "passed"
 
 
-def test_load_target_profile_overrides(tmp_path) -> None:
+def test_load_target_profile_overrides_and_validation(tmp_path) -> None:
+    import pytest
+
     from ghostuser_api.profile import load_target_profile
 
     default_prof = load_target_profile()
@@ -62,3 +88,15 @@ def test_load_target_profile_overrides(tmp_path) -> None:
     assert custom.routes.api_transfers == "/api/transfers"
     assert custom.auth.email == "qa@other.test"
     assert custom.idor.cross_tenant_order_id == "ord-999"
+
+    cfg_file.write_text('["not-an-object"]', encoding="utf-8")
+    with pytest.raises(ValueError, match="root must be a JSON object"):
+        load_target_profile(str(cfg_file))
+
+    cfg_file.write_text('{"routes": null}', encoding="utf-8")
+    with pytest.raises(ValueError, match="TargetProfile.routes"):
+        load_target_profile(str(cfg_file))
+
+    cfg_file.write_text('{"testData": {"transferAmountCents": 0}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="transferAmountCents"):
+        load_target_profile(str(cfg_file))

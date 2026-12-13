@@ -63,7 +63,7 @@ async def run_security_checks(
             )
         )
 
-    # 2. Cross-tenant IDOR 403 enforcement
+    # 2. Cross-tenant IDOR 403/404 enforcement
     t1 = time.monotonic()
     idor_id = prof.idor.cross_tenant_order_id
     idor_get = await client.get(f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers)
@@ -72,7 +72,7 @@ async def run_security_checks(
         json={"notes": "cross-tenant probe"},
         headers=headers,
     )
-    ok_idor = idor_get.status_code == 403 and idor_patch.status_code == 403
+    ok_idor = idor_get.status_code in (403, 404) and idor_patch.status_code in (403, 404)
     steps.append(
         StepResult(
             persona="api-fuzzer",
@@ -86,18 +86,24 @@ async def run_security_checks(
         )
     )
     if not ok_idor:
+        leaked = (200 <= idor_get.status_code < 300) or (200 <= idor_patch.status_code < 300)
+        is_sec = leaked or (idor_get.status_code < 500 and idor_patch.status_code < 500)
         defects.append(
             DefectFinding(
                 persona="api-fuzzer",
-                category="security",
-                severity="critical",
-                title=f"Cross-tenant IDOR vulnerability on {prof.routes.api_orders}/{idor_id}",
+                category="security" if is_sec else "reliability",
+                severity="critical" if leaked else "high",
+                title=(
+                    f"Cross-tenant IDOR vulnerability on {prof.routes.api_orders}/{idor_id}"
+                    if leaked
+                    else f"Unexpected HTTP status on cross-tenant IDOR probe at {prof.routes.api_orders}/{idor_id}"
+                ),
                 description=(
-                    f"Authenticated Acme tenant accessed Globex order: "
-                    f"GET={idor_get.status_code}, PATCH={idor_patch.status_code} (expected 403)."
+                    f"Cross-tenant boundary probe on {prof.routes.api_orders}/{idor_id} returned "
+                    f"GET={idor_get.status_code}, PATCH={idor_patch.status_code} (expected 403 or 404)."
                 ),
                 endpoint=f"{prof.routes.api_orders}/:id",
-                stack_trace=f"IDORBypass: GET={idor_get.status_code} PATCH={idor_patch.status_code}",
+                stack_trace=f"IDORCheck: GET={idor_get.status_code} PATCH={idor_patch.status_code}",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=build_curl_repro(
@@ -116,10 +122,28 @@ async def run_security_checks(
         ("q_sqli", {"q": "' OR '1'='1"}, 200),
     ]
     boundary_failures: list[str] = []
+    sqli_leaked = False
     for label, params, expected in boundary_cases:
         resp = await client.get(f"{target_url}{prof.routes.api_orders}", params=params, headers=headers)
-        if resp.status_code >= 500 or (expected == 400 and resp.status_code != 400):
+        bad_400 = expected == 400 and resp.status_code != 400
+        bad_200 = expected == 200 and resp.status_code != 200
+        if resp.status_code >= 500 or bad_400 or bad_200:
             boundary_failures.append(f"{label}->{resp.status_code}")
+        elif label == "q_sqli" and resp.status_code == 200:
+            try:
+                sqli_data = resp.json()
+            except ValueError:
+                sqli_data = None
+            items = (
+                sqli_data
+                if isinstance(sqli_data, list)
+                else (sqli_data.get("items", []) if isinstance(sqli_data, dict) else [])
+            )
+            if isinstance(items, list) and any(
+                isinstance(item, dict) and item.get("id") == idor_id for item in items
+            ):
+                sqli_leaked = True
+                boundary_failures.append("q_sqli->leaked_cross_tenant")
 
     steps.append(
         StepResult(
@@ -127,7 +151,7 @@ async def run_security_checks(
             step_name="pagination_filter_boundaries",
             status="failed" if boundary_failures else "passed",
             duration_ms=int((time.monotonic() - t2) * 1000),
-            endpoint="/api/orders",
+            endpoint=prof.routes.api_orders,
             trace_id=trace_ctx.trace_id,
             traceparent=trace_ctx.traceparent,
             detail="all boundaries validated" if not boundary_failures else ", ".join(boundary_failures),
@@ -137,15 +161,21 @@ async def run_security_checks(
         defects.append(
             DefectFinding(
                 persona="api-fuzzer",
-                category="functional",
-                severity="medium",
-                title="Pagination/filter boundary validation failure on GET /api/orders",
+                category="security" if sqli_leaked else "functional",
+                severity="critical" if sqli_leaked else "medium",
+                title=(
+                    f"SQL injection filter exposed cross-tenant records on GET {prof.routes.api_orders}"
+                    if sqli_leaked
+                    else f"Pagination/filter boundary validation failure on GET {prof.routes.api_orders}"
+                ),
                 description=f"Boundary checks failed: {', '.join(boundary_failures)}",
-                endpoint="/api/orders",
+                endpoint=prof.routes.api_orders,
                 stack_trace=f"BoundaryCheckError: {', '.join(boundary_failures)}",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders?limit=-1", headers=headers),
+                repro_curl=build_curl_repro(
+                    "GET", f"{target_url}{prof.routes.api_orders}?limit=-1", headers=headers
+                ),
             )
         )
 
@@ -155,7 +185,7 @@ async def run_security_checks(
     saw_429 = False
     retry_after = ""
     for _ in range(16):
-        resp = await client.get(f"{target_url}/api/orders", headers=rl_headers)
+        resp = await client.get(f"{target_url}{prof.routes.api_orders}", headers=rl_headers)
         if resp.status_code == 429:
             saw_429 = True
             retry_after = resp.headers.get("retry-after", "")
@@ -167,7 +197,7 @@ async def run_security_checks(
             step_name="rate_limit_429_enforcement",
             status="passed" if saw_429 else "failed",
             duration_ms=int((time.monotonic() - t3) * 1000),
-            endpoint="/api/orders",
+            endpoint=prof.routes.api_orders,
             trace_id=trace_ctx.trace_id,
             traceparent=trace_ctx.traceparent,
             detail=f"429 observed (Retry-After={retry_after})" if saw_429 else "429 not triggered",
@@ -181,11 +211,11 @@ async def run_security_checks(
                 severity="high",
                 title="Rate limit 429 not enforced on burst requests",
                 description="Sent 16 rapid requests with X-RateLimit-Client header and did not receive HTTP 429.",
-                endpoint="/api/orders",
+                endpoint=prof.routes.api_orders,
                 stack_trace="RateLimitMissing: expected HTTP 429 within 16 requests",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro("GET", f"{target_url}/api/orders", headers=rl_headers),
+                repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_orders}", headers=rl_headers),
             )
         )
 

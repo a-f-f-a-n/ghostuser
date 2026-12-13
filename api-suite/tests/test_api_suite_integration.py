@@ -12,6 +12,10 @@ from ghostuser_api.cli import execute_api_suite
 class _MockTargetState:
     schema_drift: bool = False
     idor_bypass: bool = False
+    idor_not_found: bool = False
+    sqli_leak: bool = False
+    patch_force_409: bool = False
+    idem_force_429: bool = False
     balance: int = 250000
     orders: dict[str, dict[str, Any]] = {}
     idem: dict[str, dict[str, Any]] = {}
@@ -115,7 +119,10 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                 ):
                     self._json(400, {"error": "bad_request", "message": "invalid query"})
                     return
-                items = [o for o in state.orders.values() if o["tenant_id"] == "acme"]
+                if "q=" in self.path and state.sqli_leak:
+                    items = list(state.orders.values())
+                else:
+                    items = [o for o in state.orders.values() if o["tenant_id"] == "acme"]
                 if state.schema_drift and items:
                     drifted = dict(items[0])
                     drifted["amount_cents"] = str(drifted["amount_cents"])
@@ -130,7 +137,8 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                     self._json(404, {"error": "not_found", "message": "missing"})
                     return
                 if order["tenant_id"] != "acme" and not state.idor_bypass:
-                    self._json(403, {"error": "forbidden", "message": "forbidden"})
+                    code = 404 if state.idor_not_found else 403
+                    self._json(code, {"error": "denied", "message": "denied"})
                     return
                 out = dict(order)
                 if state.schema_drift:
@@ -181,6 +189,9 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                 return
             if self.path == "/api/transfers":
                 idem_key = self.headers.get("Idempotency-Key")
+                if idem_key and state.idem_force_429:
+                    self._json(429, {"error": "rate_limit", "message": "throttled"})
+                    return
                 amt = int(data.get("amount_cents", 0))
                 with lock:
                     if idem_key and idem_key in state.idem:
@@ -203,7 +214,7 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                 self._json(401, {"error": "unauthorized", "message": "auth required"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            data = json.loads(raw_body) if (raw_body := self.rfile.read(length).decode("utf-8")) else {}
             oid = self.path.rsplit("/", 1)[-1]
             with lock:
                 order = state.orders.get(oid)
@@ -211,7 +222,11 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                     self._json(404, {"error": "not_found", "message": "missing"})
                     return
                 if order["tenant_id"] != "acme" and not state.idor_bypass:
-                    self._json(403, {"error": "forbidden", "message": "forbidden"})
+                    code = 404 if state.idor_not_found else 403
+                    self._json(code, {"error": "denied", "message": "denied"})
+                    return
+                if state.patch_force_409:
+                    self._json(409, {"error": "conflict", "message": "forced conflict"})
                     return
                 if "version" in data and data["version"] != order["version"]:
                     self._json(409, {"error": "conflict", "message": "stale version"})
@@ -253,5 +268,43 @@ def test_api_suite_clean_and_drift_detection() -> None:
         categories = {d.category for d in drifted.defects}
         assert "schema_drift" in categories
         assert "security" in categories
+    finally:
+        server.shutdown()
+
+
+def test_idor_404_accepted_and_sqli_leak_and_concurrency_failures() -> None:
+    import httpx
+
+    from ghostuser_api.concurrency_checks import run_concurrency_checks
+    from ghostuser_api.security_checks import run_security_checks
+    from ghostuser_api.tracing import parse_or_create_trace_context
+
+    state = _MockTargetState()
+    state.idor_not_found = True
+    server, port = _start_mock_target(state)
+    base_url = f"http://127.0.0.1:{port}"
+    trace_ctx = parse_or_create_trace_context()
+
+    async def _run_cases() -> None:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            steps, defects = await run_security_checks(client, base_url, "tok-alice", trace_ctx)
+            assert all(s.status == "passed" for s in steps)
+            assert defects == []
+
+            state.sqli_leak = True
+            steps_leak, defects_leak = await run_security_checks(client, base_url, "tok-alice", trace_ctx)
+            assert any(s.step_name == "pagination_filter_boundaries" and s.status == "failed" for s in steps_leak)
+            assert any(d.severity == "critical" and d.category == "security" for d in defects_leak)
+
+            state.idem_force_429 = True
+            state.patch_force_409 = True
+            c_steps, c_defects = await run_concurrency_checks(client, base_url, "tok-alice", trace_ctx)
+            step_map = {s.step_name: s.status for s in c_steps}
+            assert step_map["idempotency_key_parallel_replay"] == "failed"
+            assert step_map["optimistic_lock_parallel_patch"] == "failed"
+            assert len(c_defects) >= 2
+
+    try:
+        asyncio.run(_run_cases())
     finally:
         server.shutdown()

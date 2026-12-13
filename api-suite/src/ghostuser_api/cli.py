@@ -10,14 +10,24 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from .concurrency_checks import run_concurrency_checks
-from .models import ApiSuiteResponse
+from .models import ApiSuiteResponse, DefectFinding, StepResult
+from .profile import load_target_profile
 from .schema_fuzzer import login_as_alice, run_schema_and_stateful_checks
 from .security_checks import run_security_checks
 from .tracing import parse_or_create_trace_context
+
+
+def _validate_target_url(raw: str) -> str:
+    clean = raw.strip().rstrip("/")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid target_url scheme or host: {raw!r}")
+    return clean
 
 
 async def execute_api_suite(
@@ -26,20 +36,85 @@ async def execute_api_suite(
     traceparent: str | None = None,
 ) -> ApiSuiteResponse:
     t0 = time.monotonic()
-    clean_url = target_url.rstrip("/")
+    clean_url = _validate_target_url(target_url)
     trace_ctx = parse_or_create_trace_context(traceparent)
+    prof = load_target_profile()
+
+    all_steps: list[StepResult] = []
+    all_defects: list[DefectFinding] = []
+    drift_count = 0
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        token = await login_as_alice(client, clean_url, trace_ctx)
+        token = await login_as_alice(client, clean_url, trace_ctx, profile=prof)
 
-        schema_steps, schema_defects, drift_count = await run_schema_and_stateful_checks(
-            client, clean_url, token, trace_ctx
-        )
-        sec_steps, sec_defects = await run_security_checks(client, clean_url, token, trace_ctx)
-        conc_steps, conc_defects = await run_concurrency_checks(client, clean_url, token, trace_ctx)
+        try:
+            s_steps, s_defects, drift_count = await run_schema_and_stateful_checks(
+                client, clean_url, token, trace_ctx, profile=prof
+            )
+            all_steps.extend(s_steps)
+            all_defects.extend(s_defects)
+        except Exception as exc:
+            all_steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="schema_fuzzer_execution",
+                    status="failed",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    endpoint=prof.routes.openapi,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=str(exc),
+                )
+            )
+            all_defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="reliability",
+                    severity="high",
+                    title="Schema & stateful API checks failed unexpectedly",
+                    description=str(exc),
+                    endpoint=prof.routes.openapi,
+                    stack_trace=repr(exc),
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                )
+            )
 
-    all_steps = schema_steps + sec_steps + conc_steps
-    all_defects = schema_defects + sec_defects + conc_defects
+        for phase_name, endpoint, fn in (
+            ("security_checks", prof.routes.api_orders, run_security_checks),
+            ("concurrency_checks", prof.routes.api_transfers, run_concurrency_checks),
+        ):
+            try:
+                p_steps, p_defects = await fn(client, clean_url, token, trace_ctx, profile=prof)
+                all_steps.extend(p_steps)
+                all_defects.extend(p_defects)
+            except Exception as exc:
+                all_steps.append(
+                    StepResult(
+                        persona="api-fuzzer",
+                        step_name=f"{phase_name}_execution",
+                        status="failed",
+                        duration_ms=int((time.monotonic() - t0) * 1000),
+                        endpoint=endpoint,
+                        trace_id=trace_ctx.trace_id,
+                        traceparent=trace_ctx.traceparent,
+                        detail=str(exc),
+                    )
+                )
+                all_defects.append(
+                    DefectFinding(
+                        persona="api-fuzzer",
+                        category="reliability",
+                        severity="high",
+                        title=f"API {phase_name} failed unexpectedly",
+                        description=str(exc),
+                        endpoint=endpoint,
+                        stack_trace=repr(exc),
+                        trace_id=trace_ctx.trace_id,
+                        traceparent=trace_ctx.traceparent,
+                    )
+                )
+
     failed = len(all_defects) > 0 or any(s.status == "failed" for s in all_steps)
 
     return ApiSuiteResponse(
@@ -62,6 +137,8 @@ def _serve(port: int) -> None:
     run_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -83,6 +160,9 @@ def _serve(port: int) -> None:
             if self.path != "/run":
                 self._send_json(404, {"error": "not_found"})
                 return
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                self._send_json(400, {"error": "bad_request", "message": "Chunked encoding is not supported"})
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -96,13 +176,23 @@ def _serve(port: int) -> None:
                 body = json.loads(raw.decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("Expected JSON object")
+                raw_target = body.get("target_url")
+                if raw_target is not None and not isinstance(raw_target, str):
+                    raise ValueError("target_url must be a string")
+                env_target = os.environ.get("TARGET_URL", "http://demo-target:3000")
+                target_url = _validate_target_url(raw_target if raw_target and raw_target.strip() else env_target)
+                raw_run_id = body.get("run_id")
+                if raw_run_id is not None and (not isinstance(raw_run_id, str) or not raw_run_id.strip()):
+                    raise ValueError("run_id must be a non-empty string")
+                run_id = raw_run_id.strip() if raw_run_id else f"api-{int(time.time())}"
+                raw_tp = body.get("traceparent")
+                if raw_tp is not None and not isinstance(raw_tp, str):
+                    raise ValueError("traceparent must be a string")
+                tp = raw_tp or self.headers.get("traceparent")
             except Exception as exc:
                 self._send_json(400, {"error": "bad_request", "message": str(exc)})
                 return
             try:
-                target_url = body.get("target_url") or os.environ.get("TARGET_URL", "http://demo-target:3000")
-                run_id = body.get("run_id") or f"api-{int(time.time())}"
-                tp = body.get("traceparent") or self.headers.get("traceparent")
                 with run_lock:
                     result = asyncio.run(execute_api_suite(target_url, run_id, tp))
                 self._send_json(200, result.model_dump())

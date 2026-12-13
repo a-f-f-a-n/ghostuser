@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from typing import Any
 
 import httpx
 
@@ -10,6 +11,24 @@ from .models import DefectFinding, StepResult
 from .profile import TargetProfile, load_target_profile
 from .repro import build_curl_repro
 from .tracing import TraceContext
+
+
+def _safe_json_dict(resp: httpx.Response) -> dict[str, Any] | None:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _read_balance(resp: httpx.Response) -> int | None:
+    if resp.status_code != 200:
+        return None
+    data = _safe_json_dict(resp)
+    if not data or isinstance(data.get("balance_cents"), bool):
+        return None
+    val = data.get("balance_cents")
+    return val if isinstance(val, int) else None
 
 
 async def run_concurrency_checks(
@@ -27,7 +46,7 @@ async def run_concurrency_checks(
     # 1. Parallel Idempotency-Key replay safety
     t0 = time.monotonic()
     bal_before_resp = await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)
-    bal_before = int(bal_before_resp.json()["balance_cents"])
+    bal_before = _read_balance(bal_before_resp)
 
     idem_key = f"api-idem-{uuid.uuid4().hex[:12]}"
     tx_payload = {
@@ -38,105 +57,17 @@ async def run_concurrency_checks(
     }
     idem_headers = {**headers, "Idempotency-Key": idem_key}
 
-    replay_resps = await asyncio.gather(
-        *[
-            client.post(f"{target_url}{prof.routes.api_transfers}", json=tx_payload, headers=idem_headers)
-            for _ in range(4)
-        ]
-    )
-    bal_after_resp = await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)
-    bal_after = int(bal_after_resp.json()["balance_cents"])
-
-    tx_ids = {r.json().get("id") for r in replay_resps if r.status_code in (200, 201) and isinstance(r.json(), dict)}
-    has_500 = any(r.status_code >= 500 for r in replay_resps)
-    deducted = bal_before - bal_after
-
-    if has_500 or len(tx_ids) > 1 or deducted > 1500:
+    if bal_before is None:
         steps.append(
             StepResult(
                 persona="api-fuzzer",
                 step_name="idempotency_key_parallel_replay",
                 status="failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
-                endpoint="/api/transfers",
-                trace_id=trace_ctx.trace_id,
-                traceparent=trace_ctx.traceparent,
-                detail=f"tx_ids={len(tx_ids)} deducted={deducted}c has_500={has_500}",
-            )
-        )
-        defects.append(
-            DefectFinding(
-                persona="api-fuzzer",
-                category="reliability" if has_500 else "idempotency",
-                severity="critical",
-                title=(
-                    "HTTP 500 during parallel Idempotency-Key transfer replay"
-                    if has_500
-                    else "Idempotency-Key replay created duplicate transfers under parallel requests"
-                ),
-                description=(
-                    f"4 parallel POST /api/transfers with identical Idempotency-Key produced "
-                    f"{len(tx_ids)} unique transfer IDs and deducted {deducted}c (expected 1 ID, 1500c)."
-                ),
-                endpoint="/api/transfers",
-                stack_trace=f"IdempotencyReplayFailure: unique_ids={len(tx_ids)} deducted={deducted}c",
-                trace_id=trace_ctx.trace_id,
-                traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro(
-                    "POST", f"{target_url}/api/transfers", headers=idem_headers, body=tx_payload
-                ),
-            )
-        )
-    else:
-        steps.append(
-            StepResult(
-                persona="api-fuzzer",
-                step_name="idempotency_key_parallel_replay",
-                status="passed",
-                duration_ms=int((time.monotonic() - t0) * 1000),
-                endpoint="/api/transfers",
-                trace_id=trace_ctx.trace_id,
-                traceparent=trace_ctx.traceparent,
-                detail=f"4 parallel replays mapped to single transfer ({deducted}c)",
-            )
-        )
-
-    # 2. Parallel non-idempotent transfer race condition check (double-spend / lost update)
-    t1 = time.monotonic()
-    bal_race_before = int(
-        (await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)).json()["balance_cents"]
-    )
-    race_resps = await asyncio.gather(
-        client.post(
-            f"{target_url}{prof.routes.api_transfers}",
-            json={"recipient": "Race Check A", "amount_cents": 1200, "currency": prof.locale.currency},
-            headers=headers,
-        ),
-        client.post(
-            f"{target_url}{prof.routes.api_transfers}",
-            json={"recipient": "Race Check B", "amount_cents": 1200, "currency": prof.locale.currency},
-            headers=headers,
-        ),
-    )
-    bal_race_after = int(
-        (await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)).json()["balance_cents"]
-    )
-    succeeded_count = sum(1 for r in race_resps if r.status_code == 201)
-    expected_race_deduction = succeeded_count * 1200
-    actual_race_deduction = bal_race_before - bal_race_after
-
-    if succeeded_count < 2:
-        statuses = [r.status_code for r in race_resps]
-        steps.append(
-            StepResult(
-                persona="api-fuzzer",
-                step_name="parallel_transfer_balance_atomicity",
-                status="failed",
-                duration_ms=int((time.monotonic() - t1) * 1000),
                 endpoint=prof.routes.api_transfers,
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                detail=f"expected 2 parallel transfers to succeed (201), got statuses={statuses}",
+                detail=f"GET {prof.routes.api_transfers} returned {bal_before_resp.status_code} (invalid balance)",
             )
         )
         defects.append(
@@ -144,23 +75,109 @@ async def run_concurrency_checks(
                 persona="api-fuzzer",
                 category="reliability",
                 severity="critical",
-                title="Parallel POST /api/transfers requests unexpectedly rejected",
-                description=(
-                    f"Expected 2 simultaneous transfers to return 201, but got HTTP statuses={statuses}."
-                ),
+                title=f"Unable to read transfer balance from GET {prof.routes.api_transfers}",
+                description=f"Expected HTTP 200 JSON with balance_cents, got HTTP {bal_before_resp.status_code}.",
                 endpoint=prof.routes.api_transfers,
-                stack_trace=f"ParallelTransferFailure: statuses={statuses}",
+                stack_trace=f"BalanceReadFailure: GET {prof.routes.api_transfers} -> {bal_before_resp.status_code}",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro(
-                    "POST",
-                    f"{target_url}{prof.routes.api_transfers}",
-                    headers=headers,
-                    body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
-                ),
+                repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_transfers}", headers=headers),
             )
         )
-    elif actual_race_deduction != expected_race_deduction:
+    else:
+        replay_resps = await asyncio.gather(
+            *[
+                client.post(f"{target_url}{prof.routes.api_transfers}", json=tx_payload, headers=idem_headers)
+                for _ in range(4)
+            ]
+        )
+        bal_after_resp = await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)
+        bal_after = _read_balance(bal_after_resp)
+
+        tx_ids: set[str] = set()
+        success_count = 0
+        for r in replay_resps:
+            if r.status_code in (200, 201):
+                success_count += 1
+                data = _safe_json_dict(r)
+                if data and data.get("id") is not None:
+                    tx_ids.add(str(data["id"]))
+
+        has_500 = any(r.status_code >= 500 for r in replay_resps)
+        deducted = (bal_before - bal_after) if bal_after is not None else -1
+
+        if (
+            bal_after is None
+            or has_500
+            or len(tx_ids) > 1
+            or deducted > 1500
+            or success_count == 0
+            or deducted != 1500
+        ):
+            statuses = [r.status_code for r in replay_resps]
+            dup_violation = len(tx_ids) > 1 or deducted > 1500
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="idempotency_key_parallel_replay",
+                    status="failed",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"tx_ids={len(tx_ids)} deducted={deducted}c statuses={statuses}",
+                )
+            )
+            defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="idempotency" if dup_violation and not has_500 else "reliability",
+                    severity="critical",
+                    title=(
+                        "Idempotency-Key replay created duplicate transfers under parallel requests"
+                        if dup_violation
+                        else (
+                            f"HTTP 500 during parallel Idempotency-Key transfer replay on {prof.routes.api_transfers}"
+                            if has_500
+                            else f"Parallel Idempotency-Key transfer replay did not settle cleanly ({statuses})"
+                        )
+                    ),
+                    description=(
+                        f"4 parallel POST {prof.routes.api_transfers} with identical Idempotency-Key returned "
+                        f"statuses={statuses}, {len(tx_ids)} unique transfer IDs, and deducted {deducted}c "
+                        f"(expected 1 ID, 1500c)."
+                    ),
+                    endpoint=prof.routes.api_transfers,
+                    stack_trace=(
+                        f"IdempotencyReplayFailure: unique_ids={len(tx_ids)} "
+                        f"deducted={deducted}c statuses={statuses}"
+                    ),
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    repro_curl=build_curl_repro(
+                        "POST", f"{target_url}{prof.routes.api_transfers}", headers=idem_headers, body=tx_payload
+                    ),
+                )
+            )
+        else:
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="idempotency_key_parallel_replay",
+                    status="passed",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"4 parallel replays mapped to single transfer ({deducted}c)",
+                )
+            )
+
+    # 2. Parallel non-idempotent transfer race condition check (double-spend / lost update)
+    t1 = time.monotonic()
+    bal_race_before_resp = await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)
+    bal_race_before = _read_balance(bal_race_before_resp)
+    if bal_race_before is None:
         steps.append(
             StepResult(
                 persona="api-fuzzer",
@@ -170,70 +187,159 @@ async def run_concurrency_checks(
                 endpoint=prof.routes.api_transfers,
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                detail=f"expected_deduction={expected_race_deduction}c actual={actual_race_deduction}c",
+                detail=f"GET {prof.routes.api_transfers} returned {bal_race_before_resp.status_code}",
             )
         )
         defects.append(
             DefectFinding(
                 persona="api-fuzzer",
-                category="concurrency",
+                category="reliability",
                 severity="critical",
-                title="Parallel POST /api/transfers race condition causes lost balance update",
-                description=(
-                    f"{succeeded_count} parallel transfers succeeded (201) totaling {expected_race_deduction}c, "
-                    f"but account balance dropped by {actual_race_deduction}c."
-                ),
+                title=f"Unable to read transfer balance before race check on {prof.routes.api_transfers}",
+                description=f"GET {prof.routes.api_transfers} returned {bal_race_before_resp.status_code}.",
                 endpoint=prof.routes.api_transfers,
-                stack_trace=f"BalanceRaceError: expected=-{expected_race_deduction}c actual=-{actual_race_deduction}c",
+                stack_trace=f"BalanceReadFailure: {bal_race_before_resp.status_code}",
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
-                repro_curl=build_curl_repro(
-                    "POST",
-                    f"{target_url}{prof.routes.api_transfers}",
-                    headers=headers,
-                    body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
-                ),
+                repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_transfers}", headers=headers),
             )
         )
     else:
-        steps.append(
-            StepResult(
-                persona="api-fuzzer",
-                step_name="parallel_transfer_balance_atomicity",
-                status="passed",
-                duration_ms=int((time.monotonic() - t1) * 1000),
-                endpoint=prof.routes.api_transfers,
-                trace_id=trace_ctx.trace_id,
-                traceparent=trace_ctx.traceparent,
-                detail=f"exact deduction {actual_race_deduction}c across {succeeded_count} parallel transfers",
-            )
+        race_resps = await asyncio.gather(
+            client.post(
+                f"{target_url}{prof.routes.api_transfers}",
+                json={"recipient": "Race Check A", "amount_cents": 1200, "currency": prof.locale.currency},
+                headers=headers,
+            ),
+            client.post(
+                f"{target_url}{prof.routes.api_transfers}",
+                json={"recipient": "Race Check B", "amount_cents": 1200, "currency": prof.locale.currency},
+                headers=headers,
+            ),
         )
+        bal_race_after_resp = await client.get(f"{target_url}{prof.routes.api_transfers}", headers=headers)
+        bal_race_after = _read_balance(bal_race_after_resp)
+        succeeded_count = sum(1 for r in race_resps if r.status_code == 201)
+        expected_race_deduction = succeeded_count * 1200
+        actual_race_deduction = (bal_race_before - bal_race_after) if bal_race_after is not None else -1
 
-    # 3. Parallel conflicting PATCH /api/orders/:id optimistic concurrency lock
+        if bal_race_after is None or succeeded_count < 2:
+            statuses = [r.status_code for r in race_resps]
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="parallel_transfer_balance_atomicity",
+                    status="failed",
+                    duration_ms=int((time.monotonic() - t1) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"expected 2 parallel transfers to succeed (201), got statuses={statuses}",
+                )
+            )
+            defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="reliability",
+                    severity="critical",
+                    title=f"Parallel POST {prof.routes.api_transfers} requests unexpectedly rejected",
+                    description=f"Expected 2 simultaneous transfers to return 201, got HTTP statuses={statuses}.",
+                    endpoint=prof.routes.api_transfers,
+                    stack_trace=f"ParallelTransferFailure: statuses={statuses}",
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    repro_curl=build_curl_repro(
+                        "POST",
+                        f"{target_url}{prof.routes.api_transfers}",
+                        headers=headers,
+                        body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
+                    ),
+                )
+            )
+        elif actual_race_deduction != expected_race_deduction:
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="parallel_transfer_balance_atomicity",
+                    status="failed",
+                    duration_ms=int((time.monotonic() - t1) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"expected_deduction={expected_race_deduction}c actual={actual_race_deduction}c",
+                )
+            )
+            defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="concurrency",
+                    severity="critical",
+                    title=f"Parallel POST {prof.routes.api_transfers} race condition causes lost balance update",
+                    description=(
+                        f"{succeeded_count} parallel transfers succeeded (201) totaling {expected_race_deduction}c, "
+                        f"but account balance dropped by {actual_race_deduction}c."
+                    ),
+                    endpoint=prof.routes.api_transfers,
+                    stack_trace=(
+                        f"BalanceRaceError: expected=-{expected_race_deduction}c "
+                        f"actual=-{actual_race_deduction}c"
+                    ),
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    repro_curl=build_curl_repro(
+                        "POST",
+                        f"{target_url}{prof.routes.api_transfers}",
+                        headers=headers,
+                        body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
+                    ),
+                )
+            )
+        else:
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="parallel_transfer_balance_atomicity",
+                    status="passed",
+                    duration_ms=int((time.monotonic() - t1) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"exact deduction {actual_race_deduction}c across {succeeded_count} parallel transfers",
+                )
+            )
+
+    # 3. Parallel conflicting PATCH orders/:id optimistic concurrency lock
     t2 = time.monotonic()
     probe_order_resp = await client.post(
         f"{target_url}{prof.routes.api_orders}",
         json={"title": "API Concurrency Lock Order", "amount_cents": 3000, "currency": prof.locale.currency},
         headers=headers,
     )
-    if probe_order_resp.status_code == 201:
-        order_id = probe_order_resp.json()["id"]
-        version = probe_order_resp.json().get("version", 1)
-        p_resps = await asyncio.gather(
-            client.patch(
-                f"{target_url}{prof.routes.api_orders}/{order_id}",
-                json={"status": "APPROVED", "version": version},
-                headers=headers,
-            ),
-            client.patch(
-                f"{target_url}{prof.routes.api_orders}/{order_id}",
-                json={"status": "CANCELLED", "version": version},
-                headers=headers,
-            ),
-        )
-        await client.delete(f"{target_url}{prof.routes.api_orders}/{order_id}", headers=headers)
+    order_data = _safe_json_dict(probe_order_resp) if probe_order_resp.status_code == 201 else None
+    order_id = order_data.get("id") if order_data else None
+    if probe_order_resp.status_code == 201 and order_id:
+        version = order_data.get("version", 1)
+        try:
+            p_resps = await asyncio.gather(
+                client.patch(
+                    f"{target_url}{prof.routes.api_orders}/{order_id}",
+                    json={"status": "APPROVED", "version": version},
+                    headers=headers,
+                ),
+                client.patch(
+                    f"{target_url}{prof.routes.api_orders}/{order_id}",
+                    json={"status": "CANCELLED", "version": version},
+                    headers=headers,
+                ),
+            )
+        finally:
+            try:
+                await client.delete(f"{target_url}{prof.routes.api_orders}/{order_id}", headers=headers)
+            except httpx.HTTPError:
+                pass
         statuses = sorted(r.status_code for r in p_resps)
-        if statuses == [200, 200]:
+        if statuses != [200, 409]:
+            both_200 = statuses == [200, 200]
             steps.append(
                 StepResult(
                     persona="api-fuzzer",
@@ -243,18 +349,25 @@ async def run_concurrency_checks(
                     endpoint=f"{prof.routes.api_orders}/:id",
                     trace_id=trace_ctx.trace_id,
                     traceparent=trace_ctx.traceparent,
-                    detail="both parallel PATCHes returned 200 without 409",
+                    detail=f"expected [200, 409] on parallel PATCH version={version}, got {statuses}",
                 )
             )
             defects.append(
                 DefectFinding(
                     persona="api-fuzzer",
-                    category="concurrency",
+                    category="concurrency" if both_200 else "reliability",
                     severity="high",
-                    title="Optimistic locking bypassed on concurrent PATCH /api/orders/:id",
-                    description=f"Two simultaneous PATCHes with version={version} both returned 200 instead of 409.",
+                    title=(
+                        f"Optimistic locking bypassed on concurrent PATCH {prof.routes.api_orders}/:id"
+                        if both_200
+                        else f"Unexpected parallel PATCH statuses {statuses} on {prof.routes.api_orders}/:id"
+                    ),
+                    description=(
+                        f"Two simultaneous PATCHes with version={version} returned "
+                        f"{statuses} instead of [200, 409]."
+                    ),
                     endpoint=f"{prof.routes.api_orders}/:id",
-                    stack_trace=f"OptimisticLockBypass: statuses={statuses}",
+                    stack_trace=f"OptimisticLockCheckFailure: statuses={statuses}",
                     trace_id=trace_ctx.trace_id,
                     traceparent=trace_ctx.traceparent,
                     repro_curl=build_curl_repro(
@@ -278,5 +391,47 @@ async def run_concurrency_checks(
                     detail=f"statuses={statuses}",
                 )
             )
+    else:
+        steps.append(
+            StepResult(
+                persona="api-fuzzer",
+                step_name="optimistic_lock_parallel_patch",
+                status="failed",
+                duration_ms=int((time.monotonic() - t2) * 1000),
+                endpoint=prof.routes.api_orders,
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                detail=f"setup POST {prof.routes.api_orders} returned {probe_order_resp.status_code}",
+            )
+        )
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="reliability",
+                severity="high",
+                title=f"Unable to create probe order for optimistic lock check ({probe_order_resp.status_code})",
+                description=(
+                    f"POST {prof.routes.api_orders} returned HTTP "
+                    f"{probe_order_resp.status_code} instead of 201."
+                ),
+                endpoint=prof.routes.api_orders,
+                stack_trace=(
+                    f"OptimisticLockSetupFailure: POST {prof.routes.api_orders} -> "
+                    f"{probe_order_resp.status_code}"
+                ),
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro(
+                    "POST",
+                    f"{target_url}{prof.routes.api_orders}",
+                    headers=headers,
+                    body={
+                        "title": "API Concurrency Lock Order",
+                        "amount_cents": 3000,
+                        "currency": prof.locale.currency,
+                    },
+                ),
+            )
+        )
 
     return steps, defects
