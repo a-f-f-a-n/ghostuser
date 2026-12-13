@@ -2,6 +2,9 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +20,6 @@ import (
 	"time"
 
 	"github.com/a-h/templ"
-
 	"github.com/ghostuser/control-plane/internal/canary"
 	"github.com/ghostuser/control-plane/internal/config"
 	"github.com/ghostuser/control-plane/internal/db"
@@ -39,6 +42,10 @@ type Server struct {
 
 	webhookMu       sync.Mutex
 	webhookMessages []map[string]any
+
+	noticeMu          sync.Mutex
+	lastChaosNotice   string
+	lastChaosNoticeAt time.Time
 }
 
 func NewServer(
@@ -104,7 +111,61 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/webhook/test-receiver", s.handleWebhookReceiver)
 	mux.HandleFunc("GET /api/v1/webhook/test-receiver", s.handleListWebhooks)
 
-	return mux
+	return s.securityMiddleware(mux)
+}
+
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isWebhookIngest := r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhook/test-receiver"
+		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut ||
+			r.Method == http.MethodPatch || r.Method == http.MethodDelete
+
+		if isMutating && !isWebhookIngest {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
+					return
+				}
+			}
+		}
+
+		if s.cfg.APIKey != "" && strings.HasPrefix(r.URL.Path, "/api/v1/") && !isWebhookIngest {
+			provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
+			if provided == "" {
+				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+				if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+					provided = strings.TrimSpace(authHdr[7:])
+				}
+			}
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.APIKey)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) setChaosNotice(notice string) {
+	s.noticeMu.Lock()
+	s.lastChaosNotice = notice
+	s.lastChaosNoticeAt = time.Now()
+	s.noticeMu.Unlock()
+}
+
+func (s *Server) recentChaosNotice(maxAge time.Duration) string {
+	s.noticeMu.Lock()
+	defer s.noticeMu.Unlock()
+	if s.lastChaosNotice == "" || time.Since(s.lastChaosNoticeAt) > maxAge {
+		return ""
+	}
+	return s.lastChaosNotice
 }
 
 func (s *Server) renderHTML(w http.ResponseWriter, r *http.Request, comp templ.Component) {
@@ -238,13 +299,15 @@ func (s *Server) handleOverviewPartial(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChaosPartial(w http.ResponseWriter, r *http.Request) {
-	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), ""))
+	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), s.recentChaosNotice(5*time.Second)))
 }
 
 func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request) {
 	flag := r.URL.Query().Get("flag")
 	if !isValidChaosFlag(flag) {
-		s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), "Unsupported chaos flag"))
+		notice := "Unsupported chaos flag"
+		s.setChaosNotice(notice)
+		s.renderHTML(w, r, templates.ChaosSwitchboardPartial(s.safeChaosFlags(r.Context()), notice))
 		return
 	}
 	val := r.URL.Query().Get("value") == "true"
@@ -252,7 +315,9 @@ func (s *Server) handleChaosTogglePartial(w http.ResponseWriter, r *http.Request
 	notice := fmt.Sprintf("Set %s=%v on demo-target", flag, val)
 	if err != nil {
 		notice = "Failed to update demo-target chaos flag: " + err.Error()
+		flags = s.safeChaosFlags(r.Context())
 	}
+	s.setChaosNotice(notice)
 	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(flags, notice))
 }
 
@@ -261,7 +326,9 @@ func (s *Server) handleChaosResetPartial(w http.ResponseWriter, r *http.Request)
 	notice := "Reset all chaos flags to clean baseline and seeded demo-target store"
 	if err != nil {
 		notice = "Reset error: " + err.Error()
+		flags = s.safeChaosFlags(r.Context())
 	}
+	s.setChaosNotice(notice)
 	s.renderHTML(w, r, templates.ChaosSwitchboardPartial(flags, notice))
 }
 
@@ -275,7 +342,9 @@ func (s *Server) handleRunsPartial(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull}); err != nil {
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	defer cancel()
+	if _, err := s.orch.TriggerRun(runCtx, orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull}); err != nil {
 		http.Error(w, "trigger run failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -288,7 +357,9 @@ func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleCanaryProbePartial(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.canary.RunOnce(r.Context()); err != nil {
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	defer cancel()
+	if _, err := s.canary.RunOnce(runCtx); err != nil {
 		log.Printf("canary probe partial warning: %v", err)
 	}
 	runs, err := s.store.ListRuns(r.Context(), 20)
@@ -352,15 +423,24 @@ func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
 	file := r.PathValue("file")
 	rel := filepath.Join(runID, file)
-	fullPath, ok := safeJoinArtifact(s.cfg.ArtifactsDir, rel)
-	if !ok {
-		http.Error(w, "invalid artifact path", http.StatusBadRequest)
+	fullPath, err := safeJoinArtifact(s.cfg.ArtifactsDir, rel)
+	if err != nil {
+		if errors.Is(err, errInvalidArtifactPath) {
+			http.Error(w, "invalid artifact path", http.StatusBadRequest)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 	fi, err := os.Stat(fullPath)
 	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !strings.EqualFold(filepath.Ext(fullPath), ".png") {
+		base := strings.ReplaceAll(filepath.Base(fullPath), `"`, "_")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, base))
 	}
 	http.ServeFile(w, r, fullPath)
 }
@@ -376,6 +456,10 @@ func (s *Server) handleListRunsAPI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, runs)
 }
 
+func isValidRunMode(mode models.RunMode) bool {
+	return mode == "" || mode == models.ModeFull || mode == models.ModeCanary || mode == models.ModePRGate
+}
+
 func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
@@ -387,7 +471,13 @@ func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
 		return
 	}
-	run, err := s.orch.TriggerRun(r.Context(), orchestrator.TriggerOptions{
+	if !isValidRunMode(body.Mode) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be full, canary, or pr_gate"})
+		return
+	}
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	defer cancel()
+	run, err := s.orch.TriggerRun(runCtx, orchestrator.TriggerOptions{
 		Branch:   body.Branch,
 		Mode:     body.Mode,
 		Personas: body.Personas,
@@ -482,7 +572,9 @@ func (s *Server) handleCanaryStatusAPI(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCanaryProbeAPI(w http.ResponseWriter, r *http.Request) {
-	run, err := s.canary.RunOnce(r.Context())
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	defer cancel()
+	run, err := s.canary.RunOnce(runCtx)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error":  err.Error(),
@@ -538,6 +630,14 @@ func (s *Server) handleListRemediationsAPI(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, rems)
 }
 
+func newRemediationID() string {
+	buf := make([]byte, 3)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("rem-%d", time.Now().UTC().UnixNano())
+	}
+	return fmt.Sprintf("rem-%d-%s", time.Now().UTC().UnixNano()/1e6, hex.EncodeToString(buf))
+}
+
 func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
@@ -552,7 +652,7 @@ func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ev := models.RemediationEvent{
-		ID:        fmt.Sprintf("rem-%d", time.Now().UTC().UnixNano()/1e6),
+		ID:        newRemediationID(),
 		Trigger:   body.Trigger,
 		Action:    body.Action,
 		Outcome:   body.Outcome,
@@ -571,8 +671,14 @@ func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleWebhookReceiver(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	raw, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload exceeds 1 MiB limit"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot read body"})
 		return
 	}
@@ -582,8 +688,8 @@ func (s *Server) handleWebhookReceiver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected JSON object"})
 		return
 	}
 	payload["verified_signature"] = true
@@ -601,8 +707,10 @@ func (s *Server) handleWebhookReceiver(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListWebhooks(w http.ResponseWriter, _ *http.Request) {
 	s.webhookMu.Lock()
-	defer s.webhookMu.Unlock()
-	writeJSON(w, http.StatusOK, s.webhookMessages)
+	cp := make([]map[string]any, len(s.webhookMessages))
+	copy(cp, s.webhookMessages)
+	s.webhookMu.Unlock()
+	writeJSON(w, http.StatusOK, cp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

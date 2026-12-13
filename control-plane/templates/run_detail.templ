@@ -26,7 +26,7 @@ templ RunDetailPage(
           <p class="mt-1.5 text-xs text-slate-600">
             Target: <code class="font-mono">{ run.TargetURL }</code> · Mode: <code class="font-mono">{ string(run.Mode) }</code> · Duration: <code class="font-mono tabular-nums">{ FmtInt64(run.DurationMs) }ms</code>
             if run.TraceID != "" && jaegerURL != "" {
-              <span> · Trace: <a href={ templ.SafeURL(jaegerURL + "/trace/" + run.TraceID) } target="_blank" rel="noopener" class="font-mono text-blue-600 hover:underline">{ run.TraceID }</a></span>
+              <span> · Trace: <a href={ templ.SafeURL(TraceURL(jaegerURL, run.TraceID)) } target="_blank" rel="noopener" class="font-mono text-blue-600 hover:underline">{ run.TraceID }</a></span>
             }
           </p>
         </div>
@@ -106,7 +106,7 @@ templ RunDetailPage(
                   <span>CLS { FmtFloat(pr.Vitals.CLS, 3) }</span>
                   <span>ConsoleErrs { FmtInt(pr.ConsoleErrors) }</span>
                   if pr.TraceID != "" && jaegerURL != "" {
-                    <a href={ templ.SafeURL(jaegerURL + "/trace/" + pr.TraceID) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">trace:{ shortTrace(pr.TraceID) }</a>
+                    <a href={ templ.SafeURL(TraceURL(jaegerURL, pr.TraceID)) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">trace:{ shortTrace(pr.TraceID) }</a>
                   }
                 </div>
               </div>

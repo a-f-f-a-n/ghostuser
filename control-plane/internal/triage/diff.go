@@ -163,6 +163,34 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		report.Reasons = append(report.Reasons, fmt.Sprintf("%d new regression defect(s) vs main baseline", report.NewDefectsCount))
 	}
 
+	// 1b. Catch failed persona/API steps or statuses even if no DefectFinding was attached
+	for _, pr := range run.PersonaResults {
+		hasFailedStep := false
+		for _, st := range pr.Steps {
+			if st.Status == "failed" {
+				hasFailedStep = true
+				break
+			}
+		}
+		if (pr.Status == "failed" || hasFailedStep) && len(pr.Defects) == 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported failure status without defect record", pr.Persona))
+		}
+	}
+	if run.APIResult != nil {
+		hasFailedStep := false
+		for _, st := range run.APIResult.Steps {
+			if st.Status == "failed" {
+				hasFailedStep = true
+				break
+			}
+		}
+		if (run.APIResult.Status == "failed" || hasFailedStep) && len(run.APIResult.Defects) == 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, "api-fuzzer reported failure status without defect record")
+		}
+	}
+
 	// 2. Compare per-persona p95 latency and Core Web Vitals against baseline (>25% regression)
 	for _, pr := range run.PersonaResults {
 		subject := "persona:" + pr.Persona
@@ -216,10 +244,19 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		if pr.Vitals.CLS > 0 || (hasBase && base.CLS > 0) {
 			deltaPct := 0.0
 			regressed := pr.Vitals.CLS > 0.10
-			if hasBase && base.CLS > 0 {
-				deltaPct = ((pr.Vitals.CLS - base.CLS) / base.CLS) * 100
-				if pr.Vitals.CLS > base.CLS*1.25 && pr.Vitals.CLS > 0.05 {
-					regressed = true
+			if hasBase {
+				if base.CLS == 0 {
+					if pr.Vitals.CLS > 0 {
+						deltaPct = 100.0
+					}
+					if pr.Vitals.CLS > 0.05 {
+						regressed = true
+					}
+				} else {
+					deltaPct = ((pr.Vitals.CLS - base.CLS) / base.CLS) * 100
+					if pr.Vitals.CLS > base.CLS*1.25 && (pr.Vitals.CLS-base.CLS) > 0.02 && pr.Vitals.CLS > 0.05 {
+						regressed = true
+					}
 				}
 			}
 			diffs = append(diffs, models.MetricDiff{
@@ -228,7 +265,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				BaselineValue: base.CLS,
 				CurrentValue:  pr.Vitals.CLS,
 				DeltaPercent:  math.Round(deltaPct*10) / 10,
-				ThresholdRule: "<= +25% & <= 0.10",
+				ThresholdRule: "<= +25% (or <= 0.05 from 0) & <= 0.10",
 				Regressed:     regressed,
 			})
 			if regressed {
@@ -236,6 +273,44 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				report.Reasons = append(report.Reasons,
 					fmt.Sprintf("%s CLS regressed (baseline=%.4f current=%.4f)", pr.Persona, base.CLS, pr.Vitals.CLS))
 			}
+		}
+
+		if pr.Vitals.INPMs > 200 {
+			deltaPct := 100.0
+			if hasBase && base.INPMs > 0 {
+				deltaPct = ((pr.Vitals.INPMs - base.INPMs) / base.INPMs) * 100
+			}
+			diffs = append(diffs, models.MetricDiff{
+				Subject:       subject,
+				Metric:        "inp_ms",
+				BaselineValue: base.INPMs,
+				CurrentValue:  pr.Vitals.INPMs,
+				DeltaPercent:  math.Round(deltaPct*10) / 10,
+				ThresholdRule: "<= 200ms CWV budget",
+				Regressed:     true,
+			})
+			report.Passed = false
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("%s INP regressed (baseline=%.0fms current=%.0fms)", pr.Persona, base.INPMs, pr.Vitals.INPMs))
+		}
+
+		if (hasBase && pr.ConsoleErrors > base.ConsoleErrors) || (!hasBase && pr.ConsoleErrors > 0) {
+			deltaPct := 100.0
+			if hasBase && base.ConsoleErrors > 0 {
+				deltaPct = ((float64(pr.ConsoleErrors) - float64(base.ConsoleErrors)) / float64(base.ConsoleErrors)) * 100
+			}
+			diffs = append(diffs, models.MetricDiff{
+				Subject:       subject,
+				Metric:        "console_errors",
+				BaselineValue: float64(base.ConsoleErrors),
+				CurrentValue:  float64(pr.ConsoleErrors),
+				DeltaPercent:  math.Round(deltaPct*10) / 10,
+				ThresholdRule: "<= baseline console errors",
+				Regressed:     true,
+			})
+			report.Passed = false
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("%s console errors regressed (%d -> %d)", pr.Persona, base.ConsoleErrors, pr.ConsoleErrors))
 		}
 	}
 

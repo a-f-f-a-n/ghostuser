@@ -14,6 +14,7 @@ type Event struct {
 
 type Broker struct {
 	mu      sync.RWMutex
+	closed  bool
 	clients map[chan Event]struct{}
 }
 
@@ -24,10 +25,15 @@ func NewBroker() *Broker {
 }
 
 func (b *Broker) Subscribe() chan Event {
-	ch := make(chan Event, 32)
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		ch := make(chan Event)
+		close(ch)
+		return ch
+	}
+	ch := make(chan Event, 32)
 	b.clients[ch] = struct{}{}
-	b.mu.Unlock()
 	return ch
 }
 
@@ -40,10 +46,28 @@ func (b *Broker) Unsubscribe(ch chan Event) {
 	b.mu.Unlock()
 }
 
+func (b *Broker) Close() {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	for ch := range b.clients {
+		delete(b.clients, ch)
+		close(ch)
+	}
+	b.mu.Unlock()
+}
+
 func (b *Broker) Publish(name, data string) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	ev := Event{Name: name, Data: data}
+	if b.closed {
+		return
+	}
+	safeName := strings.NewReplacer("\r", "", "\n", "").Replace(name)
+	ev := Event{Name: safeName, Data: data}
 	for ch := range b.clients {
 		select {
 		case ch <- ev:

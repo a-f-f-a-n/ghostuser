@@ -203,3 +203,79 @@ func TestComputeP95MsAccuracy(t *testing.T) {
 		t.Fatalf("expected p95=190, got %.2f", got)
 	}
 }
+
+func TestEvaluateGateZeroCLSInpConsoleAndMarkdownEscaping(t *testing.T) {
+	base := []models.BaselineMetric{
+		{
+			Key:           "persona:visual-stability",
+			Branch:        "main",
+			P95LatencyMs:  400,
+			LCPMs:         100,
+			CLS:           0,
+			INPMs:         40,
+			ConsoleErrors: 0,
+		},
+	}
+
+	// Minor sub-0.05 CLS jitter from 0 should pass
+	minor := models.RunRecord{
+		ID: "pr-minor",
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "visual-stability",
+				Status:  "passed",
+				Steps:   []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 420}},
+				Vitals:  models.WebVitals{LCPMs: 110, CLS: 0.02, INPMs: 50},
+			},
+		},
+	}
+	if g := EvaluateGate(&minor, base); !g.Passed {
+		t.Fatalf("expected sub-0.05 CLS jitter from 0 to pass, got %v", g.Reasons)
+	}
+
+	// Zero-baseline CLS -> 0.08 + INP > 200 + console errors should fail
+	clsInp := models.RunRecord{
+		ID: "pr-cls-inp",
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona:       "visual-stability",
+				Status:        "passed",
+				ConsoleErrors: 2,
+				Steps:         []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 410}},
+				Vitals:        models.WebVitals{LCPMs: 110, CLS: 0.08, INPMs: 240},
+			},
+		},
+	}
+	g2 := EvaluateGate(&clsInp, base)
+	if g2.Passed || len(g2.Reasons) < 3 {
+		t.Fatalf("expected CLS, INP, and console error regressions to fail, got passed=%v reasons=%v", g2.Passed, g2.Reasons)
+	}
+
+	// Failed step/status without defects should still fail gate
+	noDefectFail := models.RunRecord{
+		ID: "pr-step-fail",
+		APIResult: &models.APISuiteResponse{
+			Status: "failed",
+			Steps:  []models.StepResult{{StepName: "probe", Status: "failed", DurationMs: 10}},
+		},
+	}
+	if g3 := EvaluateGate(&noDefectFail, nil); g3.Passed {
+		t.Fatal("expected failed step/status without DefectFinding to fail gate")
+	}
+
+	// DeduplicateFindings preserves highest severity and merges repros
+	deduped := DeduplicateFindings([]models.DefectFinding{
+		{Category: "security", Severity: "medium", Endpoint: "/x", Title: "T", StackTrace: "S"},
+		{Category: "security", Severity: "critical", Endpoint: "/x", Title: "T", StackTrace: "S", ReproCurl: "curl | tr ```"},
+	})
+	if deduped[0].Severity != "critical" || deduped[0].ReproCurl == "" {
+		t.Fatalf("expected merged severity & repro, got %+v", deduped[0])
+	}
+
+	// Markdown escapes pipe in table cells and uses dynamic fence for triple backticks
+	noDefectFail.Defects = deduped
+	md := RenderMarkdownReport(noDefectFail, "http://localhost:16686/")
+	if !strings.Contains(md, "````bash") || strings.Contains(md, "16686//trace") {
+		t.Fatalf("unexpected markdown output:\n%s", md)
+	}
+}

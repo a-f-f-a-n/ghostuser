@@ -2,6 +2,7 @@ package templates
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/ghostuser/control-plane/internal/models"
 )
@@ -70,4 +71,8 @@ func FmtInt(v int) string {
 
 func FmtInt64(v int64) string {
 	return fmt.Sprintf("%d", v)
+}
+
+func TraceURL(jaegerURL, traceID string) string {
+	return strings.TrimRight(jaegerURL, "/") + "/trace/" + traceID
 }

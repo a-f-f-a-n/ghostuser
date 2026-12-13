@@ -2,6 +2,8 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,13 @@ import (
 	"github.com/ghostuser/control-plane/internal/models"
 	"github.com/ghostuser/control-plane/templates"
 )
+
+const (
+	maxArtifactParseBytes = 10 << 20 // 10 MiB
+	maxConsoleEntriesView = 200
+)
+
+var errInvalidArtifactPath = errors.New("invalid artifact path")
 
 type rawHAR struct {
 	Log struct {
@@ -62,13 +71,30 @@ func buildArtifactViews(artifactsDir string, run models.RunRecord) []templates.P
 	return out
 }
 
+func readBoundedArtifact(fullPath string, maxBytes int64) ([]byte, bool) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || fi.Size() > maxBytes {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return nil, false
+	}
+	return raw, true
+}
+
 func parseHAREntries(artifactsDir, relPath string) []templates.HAREntryView {
-	fullPath, ok := safeJoinArtifact(artifactsDir, relPath)
-	if !ok {
+	fullPath, err := safeJoinArtifact(artifactsDir, relPath)
+	if err != nil {
 		return nil
 	}
-	raw, err := os.ReadFile(fullPath)
-	if err != nil {
+	raw, ok := readBoundedArtifact(fullPath, maxArtifactParseBytes)
+	if !ok {
 		return nil
 	}
 	var parsed rawHAR
@@ -94,17 +120,20 @@ func parseHAREntries(artifactsDir, relPath string) []templates.HAREntryView {
 }
 
 func parseConsoleEntries(artifactsDir, relPath string) []templates.ConsoleEntryView {
-	fullPath, ok := safeJoinArtifact(artifactsDir, relPath)
-	if !ok {
+	fullPath, err := safeJoinArtifact(artifactsDir, relPath)
+	if err != nil {
 		return nil
 	}
-	raw, err := os.ReadFile(fullPath)
-	if err != nil {
+	raw, ok := readBoundedArtifact(fullPath, maxArtifactParseBytes)
+	if !ok {
 		return nil
 	}
 	var entries []rawConsoleEntry
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		return nil
+	}
+	if len(entries) > maxConsoleEntriesView {
+		entries = entries[:maxConsoleEntriesView]
 	}
 	out := make([]templates.ConsoleEntryView, 0, len(entries))
 	for _, ce := range entries {
@@ -117,18 +146,44 @@ func parseConsoleEntries(artifactsDir, relPath string) []templates.ConsoleEntryV
 	return out
 }
 
-func safeJoinArtifact(root, rel string) (string, bool) {
+func safeJoinArtifact(root, rel string) (string, error) {
 	if root == "" || rel == "" {
-		return "", false
+		return "", errInvalidArtifactPath
 	}
-	cleanRoot := filepath.Clean(root)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", errInvalidArtifactPath
+	}
 	cleanRel := filepath.Clean(strings.TrimLeft(rel, "/"))
-	if cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
-		return "", false
+	if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+		return "", errInvalidArtifactPath
 	}
-	joined := filepath.Join(cleanRoot, cleanRel)
-	if !strings.HasPrefix(joined, cleanRoot+string(filepath.Separator)) {
-		return "", false
+	joined := filepath.Join(absRoot, cleanRel)
+	lexRel, err := filepath.Rel(absRoot, joined)
+	if err != nil || lexRel == "." || strings.HasPrefix(lexRel, "..") {
+		return "", errInvalidArtifactPath
 	}
-	return joined, true
+
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
+	realTarget, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		// Detect dangling symlinks or symlinked parent dirs pointing outside realRoot
+		if info, lerr := os.Lstat(joined); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", errInvalidArtifactPath
+		}
+		if realParent, perr := filepath.EvalSymlinks(filepath.Dir(joined)); perr == nil {
+			if pRel, rerr := filepath.Rel(realRoot, realParent); rerr != nil || strings.HasPrefix(pRel, "..") {
+				return "", errInvalidArtifactPath
+			}
+		}
+		return "", err
+	}
+	realRel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || realRel == "." || strings.HasPrefix(realRel, "..") {
+		return "", errInvalidArtifactPath
+	}
+	return realTarget, nil
 }

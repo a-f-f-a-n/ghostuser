@@ -20,6 +20,7 @@ type Config struct {
 	CanaryFailureThreshold  int
 	WebhookURL             string
 	WebhookSecret          string
+	APIKey                 string
 	ControlPlaneURL        string
 	ArtifactsRetentionRuns int
 }
@@ -51,6 +52,7 @@ func Load() Config {
 		CanaryFailureThreshold: threshold,
 		WebhookURL:             os.Getenv("WEBHOOK_URL"),
 		WebhookSecret:          getEnv("WEBHOOK_SECRET", "ghostuser-sre-webhook-secret-2026"),
+		APIKey:                 os.Getenv("CONTROL_PLANE_API_KEY"),
 		ControlPlaneURL:        getEnv("CONTROL_PLANE_URL", "http://control-plane:8080"),
 		ArtifactsRetentionRuns: retention,
 	}

@@ -63,6 +63,21 @@ func ComputeFingerprint(d models.DefectFinding) string {
 	return "fp_" + hex.EncodeToString(sum[:8])
 }
 
+func severityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func DeduplicateFindings(findings []models.DefectFinding) []models.DefectFinding {
 	byFP := make(map[string]int)
 	out := make([]models.DefectFinding, 0, len(findings))
@@ -75,8 +90,26 @@ func DeduplicateFindings(findings []models.DefectFinding) []models.DefectFinding
 		}
 		if idx, exists := byFP[f.Fingerprint]; exists {
 			out[idx].Occurrences += f.Occurrences
+			if severityRank(f.Severity) > severityRank(out[idx].Severity) {
+				out[idx].Severity = f.Severity
+			}
+			if out[idx].ReproCurl == "" && f.ReproCurl != "" {
+				out[idx].ReproCurl = f.ReproCurl
+			}
+			if out[idx].ReproPlaywright == "" && f.ReproPlaywright != "" {
+				out[idx].ReproPlaywright = f.ReproPlaywright
+			}
 			if out[idx].ScreenshotPath == "" && f.ScreenshotPath != "" {
 				out[idx].ScreenshotPath = f.ScreenshotPath
+			}
+			if out[idx].TraceZipPath == "" && f.TraceZipPath != "" {
+				out[idx].TraceZipPath = f.TraceZipPath
+			}
+			if out[idx].HarPath == "" && f.HarPath != "" {
+				out[idx].HarPath = f.HarPath
+			}
+			if out[idx].ConsoleLogPath == "" && f.ConsoleLogPath != "" {
+				out[idx].ConsoleLogPath = f.ConsoleLogPath
 			}
 			continue
 		}

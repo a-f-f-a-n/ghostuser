@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"sync"
 	"time"
@@ -28,8 +30,9 @@ type Scheduler struct {
 	broker  *sse.Broker
 	client  *http.Client
 
-	mu     sync.RWMutex
-	status models.CanaryStatus
+	probeMu sync.Mutex
+	mu      sync.RWMutex
+	status  models.CanaryStatus
 	alerted bool
 }
 
@@ -77,6 +80,9 @@ func (s *Scheduler) Status() models.CanaryStatus {
 }
 
 func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+
 	run, err := s.probeFn(ctx)
 	now := time.Now().UTC()
 
@@ -86,13 +92,15 @@ func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
 	s.status.LastRunID = run.ID
 	s.status.LastTraceID = run.TraceID
 
-	passed := err == nil && run.Status == "passed"
+	passed := err == nil && run.Status == "passed" && run.GatePassed
 	var notifyEvent string
 
 	if passed {
 		if s.alerted {
 			notifyEvent = "canary_recovered"
-			s.alerted = false
+			if s.cfg.WebhookURL == "" {
+				s.alerted = false
+			}
 		}
 		s.status.ConsecutiveFailures = 0
 		s.status.Healthy = true
@@ -102,12 +110,16 @@ func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
 		if s.status.ConsecutiveFailures >= s.status.FailureThreshold {
 			s.status.Healthy = false
 			if !s.alerted {
-				s.alerted = true
 				notifyEvent = "canary_threshold_breached"
+				if s.cfg.WebhookURL == "" {
+					s.alerted = true
+				}
 			}
 		}
 		if err != nil {
 			s.status.LastMessage = fmt.Sprintf("Probe error: %v", err)
+		} else if !run.GatePassed && len(run.Defects) == 0 {
+			s.status.LastMessage = fmt.Sprintf("Gate blocked regression (trace=%s)", run.TraceID)
 		} else {
 			s.status.LastMessage = fmt.Sprintf("Probe failed (%d defects, trace=%s)", len(run.Defects), run.TraceID)
 		}
@@ -122,7 +134,17 @@ func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
 		s.broker.Publish("canary-tick", curStatus.LastRunID)
 	}
 	if notifyEvent != "" && s.cfg.WebhookURL != "" {
-		_ = s.sendSignedWebhook(ctx, notifyEvent, curStatus)
+		if wErr := s.sendSignedWebhook(ctx, notifyEvent, curStatus); wErr != nil {
+			log.Printf("canary webhook delivery failed (%s): %v", notifyEvent, wErr)
+		} else {
+			s.mu.Lock()
+			if notifyEvent == "canary_threshold_breached" {
+				s.alerted = true
+			} else if notifyEvent == "canary_recovered" {
+				s.alerted = false
+			}
+			s.mu.Unlock()
+		}
 	}
 	return run, err
 }
@@ -175,7 +197,11 @@ func (s *Scheduler) sendSignedWebhook(ctx context.Context, eventType string, st 
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 

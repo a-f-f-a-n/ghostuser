@@ -136,4 +136,106 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 	if badPromoteRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on malformed promote JSON, got %d", badPromoteRec.Code)
 	}
+
+	// 6. Signed JSON null webhook must return 400 instead of nil-map panic
+	nullPayload := []byte("null")
+	nullReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhook/test-receiver", bytes.NewReader(nullPayload))
+	nullReq.Header.Set("X-GhostUser-Signature", canary.SignPayload(nullPayload, "unit-secret"))
+	nullRec := httptest.NewRecorder()
+	handler.ServeHTTP(nullRec, nullReq)
+	if nullRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on signed JSON null webhook, got %d", nullRec.Code)
+	}
+
+	// 7. Invalid run mode rejected with 400; cross-site Origin rejected with 403
+	badModeReq := httptest.NewRequest(http.MethodPost, "/api/v1/runs/trigger", strings.NewReader(`{"mode":"bogus"}`))
+	badModeRec := httptest.NewRecorder()
+	handler.ServeHTTP(badModeRec, badModeReq)
+	if badModeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid run mode, got %d", badModeRec.Code)
+	}
+
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/v1/chaos/reset", nil)
+	csrfReq.Host = "127.0.0.1:8080"
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfRec := httptest.NewRecorder()
+	handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin POST, got %d", csrfRec.Code)
+	}
+
+	// 8. Artifact symlink escape blocked with 400; normal artifact gets nosniff + attachment
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outsideFile, filepath.Join(runDir, "leak.txt"))
+	symReq := httptest.NewRequest(http.MethodGet, "/artifacts/run-test-1/leak.txt", nil)
+	symRec := httptest.NewRecorder()
+	handler.ServeHTTP(symRec, symReq)
+	if symRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on symlink artifact escape, got %d", symRec.Code)
+	}
+
+	artReq := httptest.NewRequest(http.MethodGet, "/artifacts/run-test-1/visual-stability.har", nil)
+	artRec := httptest.NewRecorder()
+	handler.ServeHTTP(artRec, artReq)
+	if artRec.Code != http.StatusOK || artRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected 200 + nosniff header, got code=%d headers=%v", artRec.Code, artRec.Header())
+	}
+
+	// 9. Optional APIKey protects /api/v1/* while preserving webhook HMAC ingress
+	cfgAuth := cfg
+	cfgAuth.APIKey = "super-secret-api-key"
+	authSrv := NewServer(cfgAuth, store, orch, sched, metrics, broker)
+	authHandler := authSrv.Handler()
+
+	unauthAPI := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+	unauthRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(unauthRec, unauthAPI)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when APIKey is configured and missing, got %d", unauthRec.Code)
+	}
+
+	authedAPI := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+	authedAPI.Header.Set("X-API-Key", "super-secret-api-key")
+	authedRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(authedRec, authedAPI)
+	if authedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid X-API-Key, got %d", authedRec.Code)
+	}
+
+	// 10. SSE Broker.Close unblocks subscribers & Metrics.RecordRun handles outage/cross-mode reset
+	ch := broker.Subscribe()
+	broker.Close()
+	if _, open := <-ch; open {
+		t.Fatal("expected SSE subscriber channel to close on broker.Close()")
+	}
+
+	m2 := telemetry.NewMetrics()
+	m2.RecordRun(models.RunRecord{Mode: models.ModeFull}) // outage: empty PersonaResults, nil APIResult -> 0s
+	m2.RecordRun(models.RunRecord{
+		Mode: models.ModeCanary,
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed"},
+			{Persona: "keyboard-a11y", Status: "passed"},
+			{Persona: "boundary-safety", Status: "passed"},
+			{Persona: "race-auth", Status: "passed"},
+			{Persona: "visual-stability", Status: "passed"},
+		},
+		APIResult: &models.APISuiteResponse{Status: "passed"},
+	})
+	mfs, err := m2.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() == "ghostuser_probe_success" {
+			for _, metric := range mf.GetMetric() {
+				if metric.GetGauge().GetValue() != 1.0 {
+					t.Fatalf("expected stale full=0 series deleted when canary=1 succeeded, got %+v", metric)
+				}
+			}
+		}
+	}
 }

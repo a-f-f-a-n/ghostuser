@@ -12,7 +12,11 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
-const maxMemoryRemediations = 1000
+const (
+	maxMemoryRuns         = 500
+	maxMemoryDefects      = 2000
+	maxMemoryRemediations = 1000
+)
 
 type Store interface {
 	SaveRun(ctx context.Context, run models.RunRecord) error
@@ -51,6 +55,21 @@ func NewMemoryStore() *MemoryStore {
 func (m *MemoryStore) SaveRun(_ context.Context, run models.RunRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, exists := m.runs[run.ID]; !exists && len(m.runs) >= maxMemoryRuns {
+		var oldestID string
+		var oldestAt time.Time
+		first := true
+		for id, existing := range m.runs {
+			if first || existing.CreatedAt.Before(oldestAt) {
+				oldestID = id
+				oldestAt = existing.CreatedAt
+				first = false
+			}
+		}
+		if oldestID != "" {
+			delete(m.runs, oldestID)
+		}
+	}
 	m.runs[run.ID] = run
 	return nil
 }
@@ -140,6 +159,21 @@ func (m *MemoryStore) UpsertDefect(_ context.Context, defect models.DefectFindin
 		m.defects[defect.Fingerprint] = existing
 		return existing, nil
 	}
+	if len(m.defects) >= maxMemoryDefects {
+		var oldestFP string
+		var oldestAt time.Time
+		first := true
+		for fp, existing := range m.defects {
+			if first || existing.LastSeenAt.Before(oldestAt) {
+				oldestFP = fp
+				oldestAt = existing.LastSeenAt
+				first = false
+			}
+		}
+		if oldestFP != "" {
+			delete(m.defects, oldestFP)
+		}
+	}
 	defect.Occurrences = inc
 	if defect.FirstSeenAt.IsZero() {
 		defect.FirstSeenAt = now
@@ -220,13 +254,15 @@ func (m *MemoryStore) ListRemediations(_ context.Context, limit int) ([]models.R
 	if n == 0 {
 		return make([]models.RemediationEvent, 0), nil
 	}
-	count := n
-	if limit > 0 && limit < count {
-		count = limit
-	}
-	out := make([]models.RemediationEvent, 0, count)
-	for i := n - 1; i >= n-count; i-- {
+	out := make([]models.RemediationEvent, 0, n)
+	for i := n - 1; i >= 0; i-- {
 		out = append(out, m.remediations[i])
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

@@ -188,7 +188,7 @@ templ RunsTablePartial(runs []models.RunRecord, jaegerURL string) {
               <td class="px-4 py-2.5 font-mono tabular-nums text-slate-700">{ FmtInt(r.SchemaDrift) }</td>
               <td class="px-4 py-2.5 font-mono">
                 if r.TraceID != "" && jaegerURL != "" {
-                  <a href={ templ.SafeURL(jaegerURL + "/trace/" + r.TraceID) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">
+                  <a href={ templ.SafeURL(TraceURL(jaegerURL, r.TraceID)) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">
                     { shortTrace(r.TraceID) }
                   </a>
                 } else {
@@ -255,7 +255,7 @@ templ DefectsTablePartial(defects []models.DefectFinding, jaegerURL string) {
                 <a href={ templ.SafeURL("/runs/" + d.RunID) } class="text-blue-600 hover:underline">Run</a>
                 if d.TraceID != "" && jaegerURL != "" {
                   <span class="mx-1 text-slate-300">·</span>
-                  <a href={ templ.SafeURL(jaegerURL + "/trace/" + d.TraceID) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">Jaeger</a>
+                  <a href={ templ.SafeURL(TraceURL(jaegerURL, d.TraceID)) } target="_blank" rel="noopener" class="text-blue-600 hover:underline">Jaeger</a>
                 }
               </td>
             </tr>
@@ -310,7 +310,7 @@ templ RemediationsPartial(events []models.RemediationEvent) {
         <div class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
           <div class="flex items-center justify-between font-mono">
             <span class="font-semibold text-slate-900">{ e.Action } ({ e.Outcome })</span>
-            <span class="text-slate-500">{ e.CreatedAt.Format("15:04:05 UTC") }</span>
+            <span class="text-slate-500">{ e.CreatedAt.UTC().Format("15:04:05 UTC") }</span>
           </div>
           <div class="mt-1 text-slate-600">{ e.Trigger } — { e.Detail }</div>
         </div>

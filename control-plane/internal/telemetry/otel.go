@@ -29,6 +29,7 @@ func InitOTel(ctx context.Context, serviceName, otlpEndpoint string) (func(conte
 	var opts []sdktrace.TracerProviderOption
 	opts = append(opts, sdktrace.WithResource(res))
 
+	var initErr error
 	if strings.TrimSpace(otlpEndpoint) != "" {
 		hostPort := otlpEndpoint
 		insecure := true
@@ -44,14 +45,15 @@ func InitOTel(ctx context.Context, serviceName, otlpEndpoint string) (func(conte
 		}
 		exp, err := otlptracehttp.New(ctx, expOpts...)
 		if err != nil {
-			return nil, fmt.Errorf("create otlp exporter: %w", err)
+			initErr = fmt.Errorf("create otlp exporter: %w", err)
+		} else {
+			opts = append(opts, sdktrace.WithBatcher(exp))
 		}
-		opts = append(opts, sdktrace.WithBatcher(exp))
 	}
 
 	tp := sdktrace.NewTracerProvider(opts...)
 	otel.SetTracerProvider(tp)
-	return tp.Shutdown, nil
+	return tp.Shutdown, initErr
 }
 
 func StartRunSpan(ctx context.Context, name string) (context.Context, trace.Span, string, string) {

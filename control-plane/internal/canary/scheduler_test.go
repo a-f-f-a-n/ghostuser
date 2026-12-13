@@ -39,9 +39,10 @@ func TestCanarySchedulerFailureThresholdAndSignedWebhook(t *testing.T) {
 			}, nil
 		}
 		return models.RunRecord{
-			ID:      "r-ok",
-			Status:  "passed",
-			TraceID: "trace-ok-1",
+			ID:         "r-ok",
+			Status:     "passed",
+			GatePassed: true,
+			TraceID:    "trace-ok-1",
 		}, nil
 	}
 
@@ -83,5 +84,53 @@ func TestCanarySchedulerFailureThresholdAndSignedWebhook(t *testing.T) {
 	}
 	if webhookCalls.Load() != 2 {
 		t.Fatalf("expected 2nd webhook on recovery, got %d", webhookCalls.Load())
+	}
+}
+
+func TestCanarySchedulerTripsOnGateRegressionAndRetriesFailedWebhook(t *testing.T) {
+	var webhookStatus atomic.Int32
+	webhookStatus.Store(http.StatusInternalServerError)
+	var delivered atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := int(webhookStatus.Load())
+		if code == http.StatusOK {
+			delivered.Add(1)
+		}
+		w.WriteHeader(code)
+	}))
+	defer srv.Close()
+
+	// Probe returns Status=passed (0 defects) but GatePassed=false (e.g. slow_queries latency regression)
+	probe := func(_ context.Context) (models.RunRecord, error) {
+		return models.RunRecord{
+			ID:         "r-slow",
+			Status:     "passed",
+			GatePassed: false,
+			TraceID:    "trace-slow",
+		}, nil
+	}
+	cfg := config.Config{
+		CanaryEnabled:          true,
+		CanaryInterval:         time.Minute,
+		CanaryFailureThreshold: 1,
+		WebhookURL:             srv.URL,
+		WebhookSecret:          "secret-xyz",
+	}
+	sched := NewSchedulerWithProbe(cfg, probe, telemetry.NewMetrics(), sse.NewBroker())
+
+	_, _ = sched.RunOnce(context.Background())
+	if sched.Status().Healthy || sched.Status().ConsecutiveFailures != 1 {
+		t.Fatalf("expected GatePassed=false to trip canary, got %+v", sched.Status())
+	}
+	if delivered.Load() != 0 {
+		t.Fatalf("expected no delivered webhook yet on 500")
+	}
+
+	// Because webhook returned 500, alerted must NOT be latched; next failure retries delivery
+	webhookStatus.Store(http.StatusOK)
+	_, _ = sched.RunOnce(context.Background())
+	if delivered.Load() != 1 {
+		t.Fatalf("expected webhook alert retry to succeed, delivered=%d", delivered.Load())
 	}
 }

@@ -98,7 +98,25 @@ func TestMemoryStoreTopKHeapAndRemediations(t *testing.T) {
 	}
 
 	rems, err := st.ListRemediations(ctx, 3)
-	if err != nil || len(rems) != 3 || rems[0].ID != "run-6" || rems[1].ID != "run-7" || rems[2].ID != "run-4" {
-		t.Fatalf("expected newest-first insert order [run-6, run-7, run-4], got %+v err=%v", rems, err)
+	if err != nil || len(rems) != 3 || rems[0].ID != "run-10" || rems[1].ID != "run-9" || rems[2].ID != "run-8" {
+		t.Fatalf("expected CreatedAt DESC order [run-10, run-9, run-8], got %+v err=%v", rems, err)
+	}
+}
+
+func TestMemoryStoreBoundedRunsAndDefects(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	defer st.Close()
+
+	baseTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < maxMemoryRuns+25; i++ {
+		_ = st.SaveRun(ctx, models.RunRecord{
+			ID:        time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+			CreatedAt: baseTime.Add(time.Duration(i) * time.Second),
+		})
+	}
+	cntRuns, err := st.CountRuns(ctx)
+	if err != nil || cntRuns != maxMemoryRuns {
+		t.Fatalf("expected runs capped at %d, got %d (err=%v)", maxMemoryRuns, cntRuns, err)
 	}
 }

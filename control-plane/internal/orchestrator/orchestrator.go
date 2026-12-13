@@ -3,6 +3,8 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -56,6 +58,38 @@ type TriggerOptions struct {
 	Personas []string
 }
 
+func randomHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%06x", time.Now().UTC().UnixNano()&0xffffff)
+	}
+	return hex.EncodeToString(buf)
+}
+
+func hasFailedComponent(run models.RunRecord) bool {
+	for _, pr := range run.PersonaResults {
+		if pr.Status == "failed" {
+			return true
+		}
+		for _, st := range pr.Steps {
+			if st.Status == "failed" {
+				return true
+			}
+		}
+	}
+	if run.APIResult != nil {
+		if run.APIResult.Status == "failed" {
+			return true
+		}
+		for _, st := range run.APIResult.Steps {
+			if st.Status == "failed" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (models.RunRecord, error) {
 	o.runMu.Lock()
 	defer o.runMu.Unlock()
@@ -68,12 +102,13 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	}
 
 	// Reset target test balances/orders cleanly before probe while keeping chaos flags intact
-	resetReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil)
-	if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
-		rResp.Body.Close()
+	if resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil); reqErr == nil {
+		if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
+			rResp.Body.Close()
+		}
 	}
 
-	runID := fmt.Sprintf("run-%d", time.Now().UTC().UnixNano()/1e6)
+	runID := fmt.Sprintf("run-%d-%s", time.Now().UTC().UnixNano()/1e6, randomHex(3))
 	spanCtx, span, traceID, tp := telemetry.StartRunSpan(ctx, fmt.Sprintf("ghostuser.%s", opts.Mode))
 	defer span.End()
 
@@ -192,10 +227,13 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	run.P95LatencyMs = triage.ComputeEndpointP95Ms(allSteps)
 	run.DurationMs = time.Since(start).Milliseconds()
 
-	baselines, _ := o.store.ListBaselines(spanCtx, "main")
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer persistCancel()
+
+	baselines, _ := o.store.ListBaselines(persistCtx, "main")
 	run.GateReport = triage.EvaluateGate(&run, baselines)
 	run.GatePassed = run.GateReport.Passed
-	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil {
+	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil && run.GatePassed && !hasFailedComponent(run) {
 		run.Status = "passed"
 	} else {
 		run.Status = "failed"
@@ -205,17 +243,17 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 
 	// Upsert deduplicated defects into global defect table and refresh occurrences
 	for i := range run.Defects {
-		if saved, err := o.store.UpsertDefect(spanCtx, run.Defects[i]); err == nil {
+		if saved, err := o.store.UpsertDefect(persistCtx, run.Defects[i]); err == nil {
 			run.Defects[i].Occurrences = saved.Occurrences
 			run.Defects[i].FirstSeenAt = saved.FirstSeenAt
 			run.Defects[i].LastSeenAt = saved.LastSeenAt
 		}
 	}
 
-	if err := o.store.SaveRun(spanCtx, run); err != nil {
+	if err := o.store.SaveRun(persistCtx, run); err != nil {
 		return run, err
 	}
-	o.PruneOldArtifacts(spanCtx)
+	o.PruneOldArtifacts(persistCtx)
 
 	if o.metrics != nil {
 		o.metrics.RecordRun(run)
@@ -427,9 +465,10 @@ func (o *Orchestrator) ResetChaosFlags(ctx context.Context) (models.ChaosFlags, 
 		return flags, err
 	}
 
-	resetReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil)
-	if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
-		rResp.Body.Close()
+	if resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil); reqErr == nil {
+		if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
+			rResp.Body.Close()
+		}
 	}
 	if o.broker != nil {
 		o.broker.Publish("chaos-updated", "reset")

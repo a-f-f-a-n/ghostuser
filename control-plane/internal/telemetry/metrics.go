@@ -95,37 +95,68 @@ func NewMetrics() *Metrics {
 	return m
 }
 
+var knownModes = []string{string(models.ModeFull), string(models.ModeCanary), string(models.ModePRGate)}
+var defaultPersonas = []string{"subway-tunnel", "keyboard-a11y", "boundary-safety", "race-auth", "visual-stability"}
+
+func (m *Metrics) setProbeStatus(persona, activeMode string, val float64) {
+	for _, other := range knownModes {
+		if other != activeMode {
+			m.ProbeSuccess.DeleteLabelValues(persona, other)
+		}
+	}
+	m.ProbeSuccess.WithLabelValues(persona, activeMode).Set(val)
+}
+
 func (m *Metrics) RecordRun(run models.RunRecord) {
 	mode := string(run.Mode)
-	for _, pr := range run.PersonaResults {
-		val := 1.0
-		if pr.Status != "passed" {
-			val = 0.0
+	if mode == "" {
+		mode = string(models.ModeFull)
+	}
+
+	regressedSubjects := make(map[string]bool)
+	for _, diff := range run.GateReport.Diffs {
+		if diff.Regressed {
+			regressedSubjects[diff.Subject] = true
 		}
-		m.ProbeSuccess.WithLabelValues(pr.Persona, mode).Set(val)
-		m.CLSScore.WithLabelValues(pr.Persona).Set(pr.Vitals.CLS)
-		m.LCPMilliseconds.WithLabelValues(pr.Persona).Set(pr.Vitals.LCPMs)
-		m.INPMilliseconds.WithLabelValues(pr.Persona).Set(pr.Vitals.INPMs)
-		if pr.ConsoleErrors > 0 {
-			m.ConsoleErrorsTotal.WithLabelValues(pr.Persona).Add(float64(pr.ConsoleErrors))
+	}
+
+	if len(run.PersonaResults) == 0 {
+		for _, p := range defaultPersonas {
+			m.setProbeStatus(p, mode, 0.0)
 		}
-		for _, s := range pr.Steps {
-			m.StepDurationSeconds.WithLabelValues(pr.Persona, s.StepName, s.Status).Observe(float64(s.DurationMs) / 1000.0)
+	} else {
+		for _, pr := range run.PersonaResults {
+			val := 1.0
+			if pr.Status != "passed" || regressedSubjects["persona:"+pr.Persona] {
+				val = 0.0
+			}
+			m.setProbeStatus(pr.Persona, mode, val)
+			m.CLSScore.WithLabelValues(pr.Persona).Set(pr.Vitals.CLS)
+			m.LCPMilliseconds.WithLabelValues(pr.Persona).Set(pr.Vitals.LCPMs)
+			m.INPMilliseconds.WithLabelValues(pr.Persona).Set(pr.Vitals.INPMs)
+			if pr.ConsoleErrors > 0 {
+				m.ConsoleErrorsTotal.WithLabelValues(pr.Persona).Add(float64(pr.ConsoleErrors))
+			}
+			for _, s := range pr.Steps {
+				m.StepDurationSeconds.WithLabelValues(pr.Persona, s.StepName, s.Status).Observe(float64(s.DurationMs) / 1000.0)
+			}
 		}
 	}
 
 	if run.APIResult != nil {
 		val := 1.0
-		if run.APIResult.Status != "passed" {
+		if run.APIResult.Status != "passed" || regressedSubjects["suite:api-fuzzer"] {
 			val = 0.0
 		}
-		m.ProbeSuccess.WithLabelValues("api-fuzzer", mode).Set(val)
+		m.setProbeStatus("api-fuzzer", mode, val)
 		if run.APIResult.SchemaDriftCount > 0 {
 			m.APISchemaDriftTotal.Add(float64(run.APIResult.SchemaDriftCount))
 		}
 		for _, s := range run.APIResult.Steps {
 			m.StepDurationSeconds.WithLabelValues("api-fuzzer", s.StepName, s.Status).Observe(float64(s.DurationMs) / 1000.0)
 		}
+	} else {
+		m.setProbeStatus("api-fuzzer", mode, 0.0)
 	}
 
 	sevCounts := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0}

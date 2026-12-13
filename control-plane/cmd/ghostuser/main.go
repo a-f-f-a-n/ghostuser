@@ -9,10 +9,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,8 +65,13 @@ func runServe() {
 	shutdownOTel, err := telemetry.InitOTel(ctx, "ghostuser-control-plane", cfg.OTLPEndpoint)
 	if err != nil {
 		log.Printf("otel init warning (continuing without OTLP exporter): %v", err)
-	} else {
-		defer func() { _ = shutdownOTel(context.Background()) }()
+	}
+	if shutdownOTel != nil {
+		defer func() {
+			shCtx, shCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shCancel()
+			_ = shutdownOTel(shCtx)
+		}()
 	}
 
 	var store db.Store
@@ -87,12 +94,18 @@ func runServe() {
 	orch := orchestrator.New(cfg, store, metrics, broker)
 	sched := canary.NewScheduler(cfg, orch, metrics, broker)
 
+	var wg sync.WaitGroup
 	if cfg.CanaryEnabled {
-		go sched.Start(ctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sched.Start(ctx)
+		}()
 		log.Printf("embedded canary scheduler enabled (interval=%s, threshold=%d)", cfg.CanaryInterval, cfg.CanaryFailureThreshold)
 	}
 
 	srv := web.NewServer(cfg, store, orch, sched, metrics, broker)
+	// Do NOT set WriteTimeout because /events SSE streams must stay open indefinitely.
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -101,17 +114,26 @@ func runServe() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
-		shCtx, shCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		broker.Close()
+		shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shCancel()
-		_ = httpSrv.Shutdown(shCtx)
+		if err := httpSrv.Shutdown(shCtx); err != nil {
+			log.Printf("http server shutdown warning: %v", err)
+		}
+		wg.Wait()
 	}()
 
 	log.Printf("ghostuser control plane listening on %s", cfg.ListenAddr)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		cancel()
+		<-shutdownDone
 		log.Fatalf("http server error: %v", err)
 	}
+	<-shutdownDone
 }
 
 func runCanaryDaemon() {
@@ -120,7 +142,7 @@ func runCanaryDaemon() {
 
 	cfg := config.Load()
 	cpURL := strings.TrimRight(cfg.ControlPlaneURL, "/")
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{Timeout: 240 * time.Second}
 
 	log.Printf("ghostuser canary daemon starting (control_plane=%s, interval=%s)", cpURL, cfg.CanaryInterval)
 
@@ -129,11 +151,12 @@ func runCanaryDaemon() {
 		if ctx.Err() != nil {
 			return
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cpURL+"/healthz", nil)
-		if resp, err := client.Do(req); err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
+		if req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cpURL+"/healthz", nil); reqErr == nil {
+			if resp, err := client.Do(req); err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					break
+				}
 			}
 		}
 		time.Sleep(1 * time.Second)
@@ -145,6 +168,9 @@ func runCanaryDaemon() {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if cfg.APIKey != "" {
+			req.Header.Set("X-API-Key", cfg.APIKey)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("canary probe request failed: %v", err)
@@ -197,6 +223,9 @@ func runGate(args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*personasPath) == "" && strings.TrimSpace(*apiPath) == "" {
+		return fmt.Errorf("at least one of --personas-report or --api-report is required")
 	}
 
 	run := models.RunRecord{
@@ -265,33 +294,52 @@ func runGate(args []string) error {
 		run.Defects = make([]models.DefectFinding, 0)
 	}
 	run.P95LatencyMs = triage.ComputeEndpointP95Ms(allSteps)
-	if len(run.Defects) == 0 {
-		run.Status = "passed"
-	} else {
-		run.Status = "failed"
-	}
 
 	var baselines []models.BaselineMetric
 	if *baselinePath != "" {
-		if rawBase, err := os.ReadFile(*baselinePath); err == nil {
-			_ = json.Unmarshal(rawBase, &baselines)
+		rawBase, err := os.ReadFile(*baselinePath)
+		if err != nil {
+			return fmt.Errorf("read baseline %s: %w", *baselinePath, err)
+		}
+		if err := json.Unmarshal(rawBase, &baselines); err != nil {
+			return fmt.Errorf("parse baseline %s: %w", *baselinePath, err)
 		}
 	}
 
 	run.GateReport = triage.EvaluateGate(&run, baselines)
 	run.GatePassed = run.GateReport.Passed
+	hasFailedStep := false
+	for _, st := range allSteps {
+		if st.Status == "failed" {
+			hasFailedStep = true
+			break
+		}
+	}
+	if len(run.Defects) == 0 && run.GatePassed && !hasFailedStep {
+		run.Status = "passed"
+	} else {
+		run.Status = "failed"
+	}
 
 	if *exportBaseline != "" {
 		exported := triage.BuildBaselinesFromRun(run, "main")
-		if bBytes, err := json.MarshalIndent(exported, "", "  "); err == nil {
-			_ = os.MkdirAll(filepath.Dir(*exportBaseline), 0o755)
-			_ = os.WriteFile(*exportBaseline, bBytes, 0o644)
+		bBytes, err := json.MarshalIndent(exported, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal exported baseline: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(*exportBaseline), 0o755); err != nil {
+			return fmt.Errorf("create baseline dir: %w", err)
+		}
+		if err := os.WriteFile(*exportBaseline, bBytes, 0o644); err != nil {
+			return fmt.Errorf("write exported baseline: %w", err)
 		}
 	}
 
 	md := triage.RenderMarkdownReport(run, *jaegerURL)
 	if *mdOut != "" {
-		_ = os.MkdirAll(filepath.Dir(*mdOut), 0o755)
+		if err := os.MkdirAll(filepath.Dir(*mdOut), 0o755); err != nil {
+			return fmt.Errorf("create markdown dir: %w", err)
+		}
 		if err := os.WriteFile(*mdOut, []byte(md), 0o644); err != nil {
 			return fmt.Errorf("write markdown report: %w", err)
 		}
@@ -304,7 +352,9 @@ func runGate(args []string) error {
 			pb.WriteString(fmt.Sprintf("- [ ] **[%s] %s** (`%s`): %s — _%s_\n",
 				item.Priority, item.Area, item.Endpoint, item.Scenario, item.Verification))
 		}
-		_ = os.MkdirAll(filepath.Dir(*planOut), 0o755)
+		if err := os.MkdirAll(filepath.Dir(*planOut), 0o755); err != nil {
+			return fmt.Errorf("create test plan dir: %w", err)
+		}
 		if err := os.WriteFile(*planOut, []byte(pb.String()), 0o644); err != nil {
 			return fmt.Errorf("write test plan: %w", err)
 		}
@@ -339,6 +389,30 @@ func sanitizeArtifactSegment(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func doTargetJSONRequest(client *http.Client, method, endpoint string, body []byte) error {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, endpoint, reader)
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", method, endpoint, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", method, endpoint, err)
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s %s returned HTTP %d: %s", method, endpoint, resp.StatusCode, string(respBytes))
+	}
+	return nil
 }
 
 func runReplay(args []string) error {
@@ -387,21 +461,28 @@ func runReplay(args []string) error {
 		}
 	}
 	targetURL = strings.TrimRight(targetURL, "/")
+	parsedTarget, err := url.Parse(targetURL)
+	if err != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" {
+		return fmt.Errorf("invalid target URL %q", targetURL)
+	}
 
 	client := &http.Client{Timeout: 120 * time.Second}
 	if *restoreChaos {
-		resetReq, _ := http.NewRequest(http.MethodPost, targetURL+"/api/reset-data", nil)
-		if resp, err := client.Do(resetReq); err == nil {
-			_ = resp.Body.Close()
+		// Always reset chaos flags first so partial/clean manifests do not inherit stale flags
+		if err := doTargetJSONRequest(client, http.MethodPost, targetURL+"/api/chaos/reset", nil); err != nil {
+			return fmt.Errorf("reset target chaos flags: %w", err)
+		}
+		if err := doTargetJSONRequest(client, http.MethodPost, targetURL+"/api/reset-data", nil); err != nil {
+			return fmt.Errorf("reset target test data: %w", err)
 		}
 		if initState, ok := manifest["initial_test_state"].(map[string]any); ok {
 			if chaosFlags, ok := initState["chaos_flags"].(map[string]any); ok && len(chaosFlags) > 0 {
-				if cBytes, err := json.Marshal(chaosFlags); err == nil {
-					putReq, _ := http.NewRequest(http.MethodPut, targetURL+"/api/chaos/flags", bytes.NewReader(cBytes))
-					putReq.Header.Set("Content-Type", "application/json")
-					if resp, err := client.Do(putReq); err == nil {
-						_ = resp.Body.Close()
-					}
+				cBytes, err := json.Marshal(chaosFlags)
+				if err != nil {
+					return fmt.Errorf("marshal chaos_flags: %w", err)
+				}
+				if err := doTargetJSONRequest(client, http.MethodPut, targetURL+"/api/chaos/flags", cBytes); err != nil {
+					return fmt.Errorf("restore chaos flags: %w", err)
 				}
 			}
 		}
@@ -417,6 +498,15 @@ func runReplay(args []string) error {
 		"record_replay":   true,
 		"replay_manifest": manifest,
 	}
+	if envMap, ok := manifest["environment"].(map[string]any); ok {
+		if modeVal, ok := envMap["mode"].(string); ok && modeVal != "" {
+			reqBody["mode"] = modeVal
+		}
+	}
+	if tp, ok := manifest["traceparent"].(string); ok && tp != "" {
+		reqBody["traceparent"] = tp
+	}
+
 	payloadBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
