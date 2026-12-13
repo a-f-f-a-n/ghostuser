@@ -4,7 +4,7 @@
   "description": "NorthStar Ledger — realistic full-stack web + REST API target with toggleable chaos/bug flags for GhostUser",
   "main": "dist/server.js",
   "scripts": {
-    "build": "tsc && cp -r src/public dist/public",
+    "build": "tsc && rm -rf dist/public && cp -r src/public dist/public",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "typecheck": "tsc --noEmit",

@@ -1,10 +1,12 @@
-import { Router, type Response } from 'express';
+import { type NextFunction, type RequestHandler, Router, type Response } from 'express';
 import {
   authenticateCredentials,
   type AuthedRequest,
   clearRateLimitBuckets,
+  loginRateLimitMiddleware,
   rateLimitMiddleware,
   requireApiAuth,
+  requireApiCookieCsrf,
   SESSION_COOKIE_NAME,
 } from '../auth';
 import {
@@ -33,6 +35,22 @@ import {
 const VALID_CURRENCIES = new Set(['CAD', 'USD', 'EUR']);
 const VALID_STATUSES = new Set<OrderStatus>(['PENDING', 'APPROVED', 'SETTLED', 'CANCELLED']);
 const ORDER_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void,
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+  };
+}
+
+function parseStrictStringInt(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^-?\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -76,7 +94,7 @@ export function buildApiRouter(): Router {
     res.json({ status: 'reset', chaos_active: activeChaosNames() });
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', loginRateLimitMiddleware, (req, res) => {
     if (!isPlainObject(req.body)) {
       badRequest(res, 'Expected JSON login payload');
       return;
@@ -119,7 +137,7 @@ export function buildApiRouter(): Router {
     });
   });
 
-  router.get('/orders', requireApiAuth, rateLimitMiddleware, async (req: AuthedRequest, res) => {
+  router.get('/orders', requireApiAuth, rateLimitMiddleware, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     if (shouldTriggerIntermittent500()) {
       res.status(500).json({ error: 'internal_error', message: 'Simulated transient database timeout on orders list' });
@@ -133,8 +151,8 @@ export function buildApiRouter(): Router {
 
     let limit = 20;
     if (rawLimit !== undefined) {
-      const parsed = Number(rawLimit);
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100 || String(rawLimit).trim() === '') {
+      const parsed = parseStrictStringInt(rawLimit);
+      if (parsed === null || parsed < 1 || parsed > 100) {
         badRequest(res, 'limit must be an integer between 1 and 100');
         return;
       }
@@ -143,8 +161,8 @@ export function buildApiRouter(): Router {
 
     let offset = 0;
     if (rawOffset !== undefined) {
-      const parsed = Number(rawOffset);
-      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 1_000_000 || String(rawOffset).trim() === '') {
+      const parsed = parseStrictStringInt(rawOffset);
+      if (parsed === null || parsed < 0 || parsed > 1_000_000) {
         badRequest(res, 'offset must be an integer between 0 and 1000000');
         return;
       }
@@ -176,9 +194,9 @@ export function buildApiRouter(): Router {
       limit: result.limit,
       offset: result.offset,
     });
-  });
+  }));
 
-  router.post('/orders', requireApiAuth, rateLimitMiddleware, async (req: AuthedRequest, res) => {
+  router.post('/orders', requireApiAuth, requireApiCookieCsrf, rateLimitMiddleware, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     if (shouldTriggerIntermittent500()) {
       res.status(500).json({ error: 'internal_error', message: 'Simulated transient ledger write error on order create' });
@@ -241,7 +259,7 @@ export function buildApiRouter(): Router {
     });
 
     res.status(201).json(formatOrderForApi(created));
-  });
+  }));
 
   router.get('/orders/:order_id', requireApiAuth, (req: AuthedRequest, res) => {
     const orderId = String(req.params.order_id ?? '');
@@ -262,7 +280,7 @@ export function buildApiRouter(): Router {
     res.json(formatOrderForApi(order));
   });
 
-  router.patch('/orders/:order_id', requireApiAuth, async (req: AuthedRequest, res) => {
+  router.patch('/orders/:order_id', requireApiAuth, requireApiCookieCsrf, asyncHandler(async (req: AuthedRequest, res) => {
     const orderId = String(req.params.order_id ?? '');
     if (!ORDER_ID_RE.test(orderId)) {
       badRequest(res, 'Invalid order_id format');
@@ -327,9 +345,9 @@ export function buildApiRouter(): Router {
       return;
     }
     res.json(formatOrderForApi(result.order));
-  });
+  }));
 
-  router.delete('/orders/:order_id', requireApiAuth, (req: AuthedRequest, res) => {
+  router.delete('/orders/:order_id', requireApiAuth, requireApiCookieCsrf, (req: AuthedRequest, res) => {
     const orderId = String(req.params.order_id ?? '');
     if (!ORDER_ID_RE.test(orderId)) {
       badRequest(res, 'Invalid order_id format');
@@ -355,7 +373,7 @@ export function buildApiRouter(): Router {
     });
   });
 
-  router.post('/transfers', requireApiAuth, rateLimitMiddleware, async (req: AuthedRequest, res) => {
+  router.post('/transfers', requireApiAuth, requireApiCookieCsrf, rateLimitMiddleware, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     if (shouldTriggerIntermittent500()) {
       res.status(500).json({ error: 'internal_error', message: 'Simulated transient payment gateway 500 error' });
@@ -398,7 +416,21 @@ export function buildApiRouter(): Router {
     }
 
     const rawIdem = req.headers['idempotency-key'];
-    const idempotencyKey = typeof rawIdem === 'string' ? rawIdem.slice(0, 128) : undefined;
+    let idempotencyKey: string | undefined;
+    if (rawIdem !== undefined) {
+      if (typeof rawIdem !== 'string') {
+        badRequest(res, 'Idempotency-Key header must be a single string');
+        return;
+      }
+      if (rawIdem.length > 128) {
+        badRequest(res, 'Idempotency-Key header must be at most 128 characters');
+        return;
+      }
+      const trimmedIdem = rawIdem.trim();
+      if (trimmedIdem.length > 0) {
+        idempotencyKey = trimmedIdem;
+      }
+    }
 
     const result = await createTransfer(req.authUser!.id, {
       recipient: recipient.trim(),
@@ -416,9 +448,16 @@ export function buildApiRouter(): Router {
       res.status(409).json({ error: 'insufficient_funds', message: 'Insufficient account balance' });
       return;
     }
+    if (result.status === 'idempotency_conflict') {
+      res.status(409).json({
+        error: 'idempotency_conflict',
+        message: 'Idempotency-Key reused with different transfer payload',
+      });
+      return;
+    }
 
     res.status(result.replayed ? 200 : 201).json(result.transfer);
-  });
+  }));
 
   return router;
 }

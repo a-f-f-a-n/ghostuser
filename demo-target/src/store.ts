@@ -39,12 +39,27 @@ export interface Transfer {
   created_at: string;
 }
 
+export type CreateTransferResult =
+  | { status: 'ok'; transfer: Transfer; replayed: boolean }
+  | { status: 'not_found' }
+  | { status: 'insufficient_funds' }
+  | { status: 'idempotency_conflict' };
+
+interface IdempotencyEntry {
+  transfer: Transfer;
+  payloadKey: string;
+}
+
 const users = new Map<string, UserAccount>();
 const orders = new Map<string, Order>();
 const transfers = new Map<string, Transfer>();
-const idempotencyCache = new Map<string, Transfer>();
+const idempotencyCache = new Map<string, IdempotencyEntry>();
+const inFlightIdempotency = new Map<string, { payloadKey: string; promise: Promise<CreateTransferResult> }>();
 
 const MAX_IDEMPOTENCY_ENTRIES = 5000;
+const MAX_STORED_ORDERS = 2000;
+const MAX_STORED_TRANSFERS = 2000;
+const SEEDED_ORDER_IDS = new Set(['ord-acme-1', 'ord-acme-2', 'ord-globex-1']);
 
 let orderSeq = 100;
 let transferSeq = 100;
@@ -54,6 +69,7 @@ export function seedStore(): void {
   orders.clear();
   transfers.clear();
   idempotencyCache.clear();
+  inFlightIdempotency.clear();
   orderSeq = 100;
   transferSeq = 100;
 
@@ -167,10 +183,13 @@ export function getOrderById(id: string, tenantId: string): { order?: Order; for
 }
 
 export function normalizeScheduledAt(input?: string): { ok: true; iso: string } | { ok: false; error: string } {
-  if (!input) {
+  if (input === undefined) {
     return { ok: true, iso: new Date().toISOString() };
   }
   const trimmed = input.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, error: 'scheduled_at must be a non-empty ISO-8601 timestamp' };
+  }
   // Reject naive DST gap in America/Toronto (2026-03-08 02:00..02:59 has no offset & doesn't exist)
   if (/^2026-03-08T02:\d{2}(:\d{2})?$/.test(trimmed)) {
     return { ok: false, error: 'Invalid America/Toronto DST spring-forward local time (nonexistent hour 02:xx)' };
@@ -213,6 +232,14 @@ export function createOrder(
     created_at: now,
     updated_at: now,
   };
+  if (orders.size >= MAX_STORED_ORDERS) {
+    for (const k of orders.keys()) {
+      if (!SEEDED_ORDER_IDS.has(k)) {
+        orders.delete(k);
+        break;
+      }
+    }
+  }
   orders.set(order.id, order);
   return order;
 }
@@ -301,69 +328,103 @@ export async function createTransfer(
     memo?: string;
     idempotencyKey?: string;
   },
-): Promise<
-  | { status: 'ok'; transfer: Transfer; replayed: boolean }
-  | { status: 'not_found' }
-  | { status: 'insufficient_funds' }
-> {
+): Promise<CreateTransferResult> {
   const user = users.get(userId);
   if (!user) return { status: 'not_found' };
 
   const flags = getChaosFlags();
   const idemKey = input.idempotencyKey?.trim() || '';
+  const currency = input.currency ?? 'CAD';
+  const payloadKey = `${input.recipient}|${input.amount_cents}|${currency}`;
+  const cacheKey = idemKey ? `${user.tenantId}:${user.id}:${idemKey}` : '';
 
-  if (idemKey && !flags.idempotency_broken) {
-    const cacheKey = `${user.tenantId}:${idemKey}`;
+  if (cacheKey && !flags.idempotency_broken) {
     const cached = idempotencyCache.get(cacheKey);
     if (cached) {
+      if (cached.payloadKey !== payloadKey) {
+        return { status: 'idempotency_conflict' };
+      }
       idempotencyCache.delete(cacheKey);
       idempotencyCache.set(cacheKey, cached);
-      return { status: 'ok', transfer: cached, replayed: true };
+      return { status: 'ok', transfer: cached.transfer, replayed: true };
+    }
+    const inFlight = inFlightIdempotency.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.payloadKey !== payloadKey) {
+        return { status: 'idempotency_conflict' };
+      }
+      const res = await inFlight.promise;
+      if (res.status === 'ok') {
+        return { status: 'ok', transfer: res.transfer, replayed: true };
+      }
+      return res;
     }
   }
 
-  if (flags.race_condition) {
-    // Deliberately read balance before async delay to expose double-spend race condition
-    const observedBalance = user.balanceCents;
-    if (observedBalance < input.amount_cents) {
-      return { status: 'insufficient_funds' };
+  const executeTransfer = async (): Promise<CreateTransferResult> => {
+    if (flags.race_condition) {
+      // Deliberately read balance before async delay to expose double-spend race condition
+      const observedBalance = user.balanceCents;
+      if (observedBalance < input.amount_cents) {
+        return { status: 'insufficient_funds' };
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      user.balanceCents = observedBalance - input.amount_cents;
+    } else {
+      if (user.balanceCents < input.amount_cents) {
+        return { status: 'insufficient_funds' };
+      }
+      user.balanceCents -= input.amount_cents;
     }
-    await new Promise((r) => setTimeout(r, 60));
-    user.balanceCents = observedBalance - input.amount_cents;
-  } else {
-    if (user.balanceCents < input.amount_cents) {
-      return { status: 'insufficient_funds' };
-    }
-    user.balanceCents -= input.amount_cents;
-  }
 
-  transferSeq += 1;
-  const transfer: Transfer = {
-    id: `tx-${user.tenantId}-${transferSeq}`,
-    tenant_id: user.tenantId,
-    from_user_id: user.id,
-    recipient: input.recipient,
-    amount_cents: input.amount_cents,
-    currency: input.currency ?? 'CAD',
-    memo: input.memo ?? '',
-    idempotency_key: idemKey || null,
-    status: 'COMPLETED',
-    balance_after_cents: user.balanceCents,
-    created_at: new Date().toISOString(),
-  };
+    transferSeq += 1;
+    const transfer: Transfer = {
+      id: `tx-${user.tenantId}-${transferSeq}`,
+      tenant_id: user.tenantId,
+      from_user_id: user.id,
+      recipient: input.recipient,
+      amount_cents: input.amount_cents,
+      currency,
+      memo: input.memo ?? '',
+      idempotency_key: idemKey || null,
+      status: 'COMPLETED',
+      balance_after_cents: user.balanceCents,
+      created_at: new Date().toISOString(),
+    };
 
-  transfers.set(transfer.id, transfer);
-  if (idemKey && !flags.idempotency_broken) {
-    const cacheKey = `${user.tenantId}:${idemKey}`;
-    if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
-      const oldestKey = idempotencyCache.keys().next().value;
+    if (transfers.size >= MAX_STORED_TRANSFERS) {
+      const oldestKey = transfers.keys().next().value;
       if (oldestKey !== undefined) {
-        idempotencyCache.delete(oldestKey);
+        transfers.delete(oldestKey);
       }
     }
-    idempotencyCache.set(cacheKey, transfer);
+    transfers.set(transfer.id, transfer);
+
+    if (cacheKey && !flags.idempotency_broken) {
+      if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+        const oldestKey = idempotencyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          idempotencyCache.delete(oldestKey);
+        }
+      }
+      idempotencyCache.set(cacheKey, { transfer, payloadKey });
+    }
+    return { status: 'ok', transfer, replayed: false };
+  };
+
+  if (cacheKey && !flags.idempotency_broken) {
+    const promise = executeTransfer();
+    inFlightIdempotency.set(cacheKey, { payloadKey, promise });
+    try {
+      return await promise;
+    } finally {
+      if (inFlightIdempotency.get(cacheKey)?.promise === promise) {
+        inFlightIdempotency.delete(cacheKey);
+      }
+    }
   }
-  return { status: 'ok', transfer, replayed: false };
+
+  return executeTransfer();
 }
 
 export function formatOrderForApi(order: Order): Record<string, unknown> {

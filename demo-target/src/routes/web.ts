@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { type NextFunction, type RequestHandler, type Response, Router } from 'express';
 import {
   authenticateCredentials,
   type AuthedRequest,
@@ -19,6 +19,24 @@ import {
   normalizeScheduledAt,
   type UserAccount,
 } from '../store';
+
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void,
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthedRequest, res, next)).catch(next);
+  };
+}
+
+function parseFormAmountCents(raw: unknown): number {
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^-?\d+$/.test(trimmed)) return NaN;
+    return Number(trimmed);
+  }
+  return NaN;
+}
 
 export function escapeHtml(input: string): string {
   return input
@@ -341,7 +359,7 @@ export function buildWebRouter(): Router {
     res.redirect('/login');
   });
 
-  router.get('/dashboard', requireWebAuth, async (req: AuthedRequest, res) => {
+  router.get('/dashboard', requireWebAuth, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     const user = req.authUser!;
     const orders = listOrdersForTenant(user.tenantId, { limit: 10, offset: 0 });
@@ -367,9 +385,9 @@ export function buildWebRouter(): Router {
         </div>
       </div>`;
     res.send(renderLayout({ title: 'Dashboard', body, user, csrfToken: req.session?.csrfToken }));
-  });
+  }));
 
-  router.get('/orders', requireWebAuth, async (req: AuthedRequest, res) => {
+  router.get('/orders', requireWebAuth, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     const flags = getChaosFlags();
     const user = req.authUser!;
@@ -439,14 +457,15 @@ export function buildWebRouter(): Router {
       </div>`;
 
     res.send(renderLayout({ title: 'Orders', body, user, csrfToken: req.session?.csrfToken }));
-  });
+  }));
 
   router.post('/orders', requireWebAuth, requireWebCsrf, (req: AuthedRequest, res) => {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-    const amountCents = Number(req.body?.amount_cents);
+    const amountCents = parseFormAmountCents(req.body?.amount_cents);
     const notes = typeof req.body?.notes === 'string' ? req.body.notes : '';
     const currency = typeof req.body?.currency === 'string' ? req.body.currency : 'CAD';
-    const scheduledAt = typeof req.body?.scheduled_at === 'string' ? req.body.scheduled_at : undefined;
+    const rawScheduled = typeof req.body?.scheduled_at === 'string' ? req.body.scheduled_at.trim() : '';
+    const scheduledAt = rawScheduled.length > 0 ? rawScheduled : undefined;
 
     if (
       !title ||
@@ -511,7 +530,7 @@ export function buildWebRouter(): Router {
     res.send(renderLayout({ title: `Order ${order.id}`, body, user: req.authUser, csrfToken: req.session?.csrfToken }));
   });
 
-  router.get('/transfers', requireWebAuth, async (req: AuthedRequest, res) => {
+  router.get('/transfers', requireWebAuth, asyncHandler(async (req: AuthedRequest, res) => {
     await maybeSlowQuery();
     const user = req.authUser!;
     const transfers = listTransfersForTenant(user.tenantId);
@@ -534,7 +553,7 @@ export function buildWebRouter(): Router {
       <div class="card">
         <p>Current Available Balance: <strong id="current-balance" data-balance-cents="${user.balanceCents}" class="mono">${formatMoney(user.balanceCents)}</strong></p>
         <div id="transfer-status" role="status" aria-live="polite"></div>
-        <form id="transfer-form" data-idempotency-key="${idempotencyKey}">
+        <form id="transfer-form" data-idempotency-key="${idempotencyKey}" data-csrf-token="${escapeHtml(req.session?.csrfToken ?? '')}">
           <label for="tx-recipient">Recipient</label>
           <input id="tx-recipient" name="recipient" type="text" required value="Vendor Clearing Co" />
           <label for="tx-amount">Amount (cents)</label>
@@ -565,22 +584,38 @@ export function buildWebRouter(): Router {
           var tbody = document.getElementById('transfer-tbody');
           if (!form) return;
 
+          var submittedCurrentKey = false;
+          function rotateIdemKeyIfSubmitted() {
+            if (!submittedCurrentKey) return;
+            var rand = (window.crypto && typeof window.crypto.randomUUID === 'function')
+              ? window.crypto.randomUUID()
+              : (String(Date.now()) + '-' + Math.random().toString(16).slice(2));
+            form.dataset.idempotencyKey = 'web-' + rand;
+            submittedCurrentKey = false;
+          }
+          ['tx-recipient', 'tx-amount', 'tx-memo'].forEach(function (id) {
+            var el = document.getElementById(id);
+            if (el) el.addEventListener('input', rotateIdemKeyIfSubmitted);
+          });
+
           async function sendTransfer(payload, idemKey, attempt) {
             try {
               var res = await fetch('/api/transfers', {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
-                  'Idempotency-Key': idemKey
+                  'Idempotency-Key': idemKey,
+                  'X-CSRF-Token': form.dataset.csrfToken || ''
                 },
                 body: JSON.stringify(payload)
               });
-              var data = await res.json();
+              var data = await res.json().catch(function () { return {}; });
               if (!res.ok) {
                 statusEl.className = 'alert alert-error';
                 statusEl.textContent = 'Transfer failed (' + res.status + '): ' + (data.message || 'error');
                 return;
               }
+              submittedCurrentKey = true;
               statusEl.className = 'alert alert-ok';
               statusEl.textContent = (res.status === 200 ? 'Idempotent replay confirmed: ' : 'Transfer completed: ') + data.id;
               balanceEl.dataset.balanceCents = String(data.balance_after_cents);
@@ -625,11 +660,11 @@ export function buildWebRouter(): Router {
       </script>`;
 
     res.send(renderLayout({ title: 'Transfers', body, user, csrfToken: req.session?.csrfToken }));
-  });
+  }));
 
-  router.post('/transfers', requireWebAuth, requireWebCsrf, async (req: AuthedRequest, res) => {
+  router.post('/transfers', requireWebAuth, requireWebCsrf, asyncHandler(async (req: AuthedRequest, res) => {
     const recipient = typeof req.body?.recipient === 'string' ? req.body.recipient.trim() : '';
-    const amountCents = Number(req.body?.amount_cents);
+    const amountCents = parseFormAmountCents(req.body?.amount_cents);
     const memo = typeof req.body?.memo === 'string' ? req.body.memo : '';
     if (
       !recipient ||
@@ -653,7 +688,7 @@ export function buildWebRouter(): Router {
       return;
     }
     res.redirect('/transfers');
-  });
+  }));
 
   router.get('/profile', requireWebAuth, (req: AuthedRequest, res) => {
     const flags = getChaosFlags();

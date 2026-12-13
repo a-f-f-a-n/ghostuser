@@ -66,22 +66,41 @@ export function tracingMiddleware(req: Request, res: Response, next: NextFunctio
   );
 
   const spanCtx = span.spanContext();
-  if (spanCtx.traceId) {
+  if (spanCtx.traceId && !/^0+$/.test(spanCtx.traceId)) {
     res.setHeader('X-Trace-Id', spanCtx.traceId);
   }
 
-  res.on('finish', () => {
+  let ended = false;
+  const finalizeSpan = (aborted: boolean) => {
+    if (ended) return;
+    ended = true;
+    const matchedRoute = req.route?.path ? `${req.baseUrl || ''}${String(req.route.path)}` : 'unmatched';
+    span.updateName(`${req.method} ${matchedRoute}`);
+    span.setAttribute('http.route', matchedRoute);
+    if (aborted) {
+      span.setAttribute('http.aborted', true);
+    }
     span.setAttribute('http.status_code', res.statusCode);
     const tenantId = (req as Request & { authUser?: { tenantId?: string } }).authUser?.tenantId;
     if (tenantId) {
       span.setAttribute('tenant.id', tenantId);
     }
-    if (res.statusCode >= 500) {
-      span.setStatus({ code: SpanStatusCode.ERROR, message: `HTTP ${res.statusCode}` });
+    if (aborted || res.statusCode >= 500) {
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: aborted ? 'Client connection closed' : `HTTP ${res.statusCode}`,
+      });
     } else {
       span.setStatus({ code: SpanStatusCode.OK });
     }
     span.end();
+  };
+
+  res.on('finish', () => finalizeSpan(false));
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      finalizeSpan(true);
+    }
   });
 
   context.with(trace.setSpan(extractedCtx, span), () => {

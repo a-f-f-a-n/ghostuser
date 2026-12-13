@@ -136,7 +136,7 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:3000'): Record<st
             amount_cents: { type: 'integer', minimum: 1 },
             currency: { type: 'string', enum: ['CAD', 'USD', 'EUR'] },
             memo: { type: 'string' },
-            idempotency_key: { type: ['string', 'null'] },
+            idempotency_key: { type: 'string', nullable: true },
             status: { type: 'string', enum: ['COMPLETED'] },
             balance_after_cents: { type: 'integer', minimum: 0 },
             created_at: { type: 'string' },
@@ -147,7 +147,7 @@ export function buildOpenApiSpec(serverUrl = 'http://localhost:3000'): Record<st
           required: ['recipient', 'amount_cents'],
           additionalProperties: false,
           properties: {
-            recipient: { type: 'string', minLength: 1, maxLength: 120 },
+            recipient: { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' },
             amount_cents: { type: 'integer', minimum: 1, maximum: 10000000 },
             currency: { type: 'string', enum: ['CAD', 'USD', 'EUR'] },
             memo: { type: 'string', maxLength: 500 },

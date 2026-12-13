@@ -12,11 +12,20 @@ const server = app.listen(port, '0.0.0.0', () => {
 
 function handleShutdown(signal: string): void {
   console.log(`northstar-demo-target shutting down on ${signal}`);
-  server.close(async () => {
+  let exiting = false;
+  const finish = async () => {
+    if (exiting) return;
+    exiting = true;
     await shutdownTracing();
     process.exit(0);
+  };
+  server.close(() => {
+    void finish();
   });
-  setTimeout(() => process.exit(0), 3000).unref();
+  server.closeIdleConnections?.();
+  setTimeout(() => {
+    void finish();
+  }, 3000).unref();
 }
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));

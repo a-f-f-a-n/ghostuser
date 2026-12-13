@@ -23,7 +23,9 @@ interface RateLimitBucket {
 }
 
 const sessions = new Map<string, SessionRecord>();
-const rateLimitBuckets = new Map<string, RateLimitBucket>();
+const userRateLimitBuckets = new Map<string, RateLimitBucket>();
+const probeRateLimitBuckets = new Map<string, RateLimitBucket>();
+const loginRateLimitBuckets = new Map<string, RateLimitBucket>();
 
 const MAX_TRACKED_ENTRIES = 2000;
 
@@ -31,11 +33,15 @@ export const SESSION_COOKIE_NAME = 'ns_session';
 
 export function clearSessionsAndRateLimits(): void {
   sessions.clear();
-  rateLimitBuckets.clear();
+  userRateLimitBuckets.clear();
+  probeRateLimitBuckets.clear();
+  loginRateLimitBuckets.clear();
 }
 
 export function clearRateLimitBuckets(): void {
-  rateLimitBuckets.clear();
+  userRateLimitBuckets.clear();
+  probeRateLimitBuckets.clear();
+  loginRateLimitBuckets.clear();
 }
 
 export function revokeSession(token: string): void {
@@ -127,6 +133,30 @@ export function requireApiAuth(req: AuthedRequest, res: Response, next: NextFunc
   next();
 }
 
+export function requireApiCookieCsrf(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.authViaCookie) {
+    next();
+    return;
+  }
+  const flags = getChaosFlags();
+  if (flags.xss_and_csrf_bypass) {
+    next();
+    return;
+  }
+  if (!req.session) {
+    res.status(401).json({ error: 'unauthorized', message: 'Valid session required' });
+    return;
+  }
+  const provided =
+    (typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined) ??
+    (typeof req.body?._csrf === 'string' ? req.body._csrf : undefined);
+  if (!provided || provided !== req.session.csrfToken) {
+    res.status(403).json({ error: 'invalid_csrf', message: 'Missing or stale CSRF token for cookie-authenticated API request' });
+    return;
+  }
+  next();
+}
+
 export function requireWebAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const { user, session, viaCookie } = extractSession(req);
   if (!user || !session) {
@@ -159,37 +189,32 @@ export function requireWebCsrf(req: AuthedRequest, res: Response, next: NextFunc
   next();
 }
 
-export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const clientHeader = req.headers['x-ratelimit-client'];
-  // Only enforce strict burst rate-limit for explicit rate-limit probes or > 1000 req/10s general clients
-  // so normal test suites and personas aren't unexpectedly starved, while X-RateLimit-Client probes hit 429 deterministically after 12 reqs.
-  const isProbeClient = typeof clientHeader === 'string' && clientHeader.trim().length > 0;
-  const bucketKey = isProbeClient
-    ? `probe:${clientHeader.trim()}`
-    : `user:${req.authUser?.id ?? req.ip ?? 'anon'}`;
-  const maxRequests = isProbeClient ? 12 : 1000;
-  const windowMs = 10_000;
-
-  const now = Date.now();
-  let bucket = rateLimitBuckets.get(bucketKey);
+function checkRateLimitBucket(
+  buckets: Map<string, RateLimitBucket>,
+  bucketKey: string,
+  maxRequests: number,
+  windowMs: number,
+  now: number,
+): boolean {
+  let bucket = buckets.get(bucketKey);
   if (bucket) {
     // O(1) LRU touch: move to most-recently-used position in Map
-    rateLimitBuckets.delete(bucketKey);
-    rateLimitBuckets.set(bucketKey, bucket);
+    buckets.delete(bucketKey);
+    buckets.set(bucketKey, bucket);
     if (bucket.ring.length !== maxRequests) {
       bucket = { ring: new Array<number>(maxRequests), head: 0, count: 0 };
-      rateLimitBuckets.set(bucketKey, bucket);
+      buckets.set(bucketKey, bucket);
     }
   } else {
-    if (rateLimitBuckets.size >= MAX_TRACKED_ENTRIES) {
+    if (buckets.size >= MAX_TRACKED_ENTRIES) {
       // O(1) LRU eviction of least-recently-used bucket
-      const oldestKey = rateLimitBuckets.keys().next().value;
+      const oldestKey = buckets.keys().next().value;
       if (oldestKey !== undefined) {
-        rateLimitBuckets.delete(oldestKey);
+        buckets.delete(oldestKey);
       }
     }
     bucket = { ring: new Array<number>(maxRequests), head: 0, count: 0 };
-    rateLimitBuckets.set(bucketKey, bucket);
+    buckets.set(bucketKey, bucket);
   }
 
   // Evict expired timestamps from ring head in amortized O(1)
@@ -200,6 +225,20 @@ export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: Nex
   }
 
   if (bucket.count >= maxRequests) {
+    return false;
+  }
+
+  const tail = (bucket.head + bucket.count) % maxRequests;
+  bucket.ring[tail] = now;
+  bucket.count += 1;
+  return true;
+}
+
+export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const windowMs = 10_000;
+  const now = Date.now();
+  const userKey = `user:${req.authUser?.id ?? req.ip ?? 'anon'}`;
+  if (!checkRateLimitBucket(userRateLimitBuckets, userKey, 1000, windowMs, now)) {
     res.setHeader('Retry-After', '10');
     res.status(429).json({
       error: 'rate_limit_exceeded',
@@ -209,8 +248,34 @@ export function rateLimitMiddleware(req: AuthedRequest, res: Response, next: Nex
     return;
   }
 
-  const tail = (bucket.head + bucket.count) % maxRequests;
-  bucket.ring[tail] = now;
-  bucket.count += 1;
+  const clientHeader = req.headers['x-ratelimit-client'];
+  // Enforce strict burst limit on isolated probe buckets without allowing bypass or eviction of user buckets.
+  if (typeof clientHeader === 'string' && clientHeader.trim().length > 0) {
+    const probeKey = `probe:${clientHeader.trim()}`;
+    if (!checkRateLimitBucket(probeRateLimitBuckets, probeKey, 12, windowMs, now)) {
+      res.setHeader('Retry-After', '10');
+      res.status(429).json({
+        error: 'rate_limit_exceeded',
+        message: 'Too many requests in 10s sliding window',
+        retry_after_seconds: 10,
+      });
+      return;
+    }
+  }
+  next();
+}
+
+export function loginRateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const now = Date.now();
+  const ipKey = `login:${req.ip ?? 'anon'}`;
+  if (!checkRateLimitBucket(loginRateLimitBuckets, ipKey, 120, 10_000, now)) {
+    res.setHeader('Retry-After', '10');
+    res.status(429).json({
+      error: 'rate_limit_exceeded',
+      message: 'Too many login attempts in 10s window',
+      retry_after_seconds: 10,
+    });
+    return;
+  }
   next();
 }

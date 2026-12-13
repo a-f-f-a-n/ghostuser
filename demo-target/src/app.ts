@@ -5,9 +5,10 @@ import { metricsMiddleware, renderPrometheusMetrics } from './metrics';
 import { buildOpenApiSpec } from './openapi';
 import { buildApiRouter } from './routes/api';
 import { buildWebRouter } from './routes/web';
-import { tracingMiddleware } from './tracing';
+import { initTracing, tracingMiddleware } from './tracing';
 
 export function createApp(): express.Express {
+  initTracing();
   const app = express();
 
   app.use(tracingMiddleware);

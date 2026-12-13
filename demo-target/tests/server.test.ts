@@ -262,4 +262,86 @@ describe('NorthStar Demo Target', () => {
       .set('X-RateLimit-Client', 'ring-test-b');
     expect(isolated.status).toBe(200);
   });
+
+  it('rejects qs object query attacks cleanly, enforces cookie CSRF on API, and validates traceparent', async () => {
+    const { token, csrf, cookie } = await loginAlice();
+
+    const qsAttack = await request(app)
+      .get('/api/orders?limit[valueOf]=1&limit[toString]=1&offset[valueOf]=1')
+      .set('Authorization', `Bearer ${token}`)
+      .set('traceparent', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
+    expect(qsAttack.status).toBe(400);
+    expect(qsAttack.headers['x-trace-id']).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+
+    const cookieNoCsrf = await request(app)
+      .post('/api/orders')
+      .set('Cookie', cookie)
+      .send({ title: 'Cookie No CSRF', amount_cents: 100 });
+    expect(cookieNoCsrf.status).toBe(403);
+
+    const cookieWithCsrf = await request(app)
+      .post('/api/orders')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrf)
+      .send({ title: 'Cookie Valid CSRF', amount_cents: 100 });
+    expect(cookieWithCsrf.status).toBe(201);
+
+    const bearerNoCsrf = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ title: 'Bearer Client', amount_cents: 100 });
+    expect(bearerNoCsrf.status).toBe(201);
+  });
+
+  it('isolates race_condition from Idempotency-Key deduplication, enforces 409 payload mismatch, and validates OpenAPI 3.0.3', async () => {
+    const { token } = await loginAlice();
+
+    // OpenAPI 3.0.3 nullable check
+    const spec = await request(app).get('/openapi.json');
+    expect(spec.body.components.schemas.Transfer.properties.idempotency_key).toEqual({
+      type: 'string',
+      nullable: true,
+    });
+
+    // Empty scheduled_at and >128 char Idempotency-Key return 400
+    const badSched = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ title: 'Blank Sched', amount_cents: 100, scheduled_at: '' });
+    expect(badSched.status).toBe(400);
+
+    const longIdem = await request(app)
+      .post('/api/transfers')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'k'.repeat(129))
+      .send({ recipient: 'Vendor A', amount_cents: 500 });
+    expect(longIdem.status).toBe(400);
+
+    // race_condition ON with idempotency_broken OFF still deduplicates parallel Idempotency-Key requests
+    setChaosFlags({ race_condition: true, idempotency_broken: false });
+    const [p1, p2] = await Promise.all([
+      request(app)
+        .post('/api/transfers')
+        .set('Authorization', `Bearer ${token}`)
+        .set('Idempotency-Key', 'race-safe-idem-1')
+        .send({ recipient: 'Vendor A', amount_cents: 1000 }),
+      request(app)
+        .post('/api/transfers')
+        .set('Authorization', `Bearer ${token}`)
+        .set('Idempotency-Key', 'race-safe-idem-1')
+        .send({ recipient: 'Vendor A', amount_cents: 1000 }),
+    ]);
+    expect([p1.status, p2.status].sort()).toEqual([200, 201]);
+    expect(p1.body.id).toBe(p2.body.id);
+    const listAfter = await request(app).get('/api/transfers').set('Authorization', `Bearer ${token}`);
+    expect(listAfter.body.balance_cents).toBe(249000);
+
+    // Different payload with same Idempotency-Key returns 409
+    const mismatch = await request(app)
+      .post('/api/transfers')
+      .set('Authorization', `Bearer ${token}`)
+      .set('Idempotency-Key', 'race-safe-idem-1')
+      .send({ recipient: 'Vendor B', amount_cents: 2000 });
+    expect(mismatch.status).toBe(409);
+  });
 });
