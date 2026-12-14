@@ -142,7 +142,9 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		if s.cfg.APIKey != "" && strings.HasPrefix(r.URL.Path, "/api/v1/") && !isWebhookIngest {
+		isAPIProtected := strings.HasPrefix(r.URL.Path, "/api/v1/") && !isWebhookIngest
+		isPartialMutating := isMutating && strings.HasPrefix(r.URL.Path, "/partials/")
+		if s.cfg.APIKey != "" && (isAPIProtected || isPartialMutating) {
 			provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
 			if provided == "" {
 				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))

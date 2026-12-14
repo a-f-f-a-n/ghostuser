@@ -205,6 +205,34 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 		t.Fatalf("expected 200 with valid X-API-Key, got %d", authedRec.Code)
 	}
 
+	for _, partialPath := range []string{
+		"/partials/runs/trigger",
+		"/partials/chaos/toggle",
+		"/partials/baselines/promote?run_id=run-test-1",
+	} {
+		unauthPartial := httptest.NewRequest(http.MethodPost, partialPath, nil)
+		unauthPartialRec := httptest.NewRecorder()
+		authHandler.ServeHTTP(unauthPartialRec, unauthPartial)
+		if unauthPartialRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated POST %s when APIKey configured, got %d", partialPath, unauthPartialRec.Code)
+		}
+	}
+
+	authedPartial := httptest.NewRequest(http.MethodPost, "/partials/baselines/promote?run_id=run-test-1", nil)
+	authedPartial.Header.Set("X-API-Key", "super-secret-api-key")
+	authedPartialRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(authedPartialRec, authedPartial)
+	if authedPartialRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated POST /partials/baselines/promote, got %d body=%s", authedPartialRec.Code, authedPartialRec.Body.String())
+	}
+
+	getPartial := httptest.NewRequest(http.MethodGet, "/partials/runs", nil)
+	getPartialRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(getPartialRec, getPartial)
+	if getPartialRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for read-only GET /partials/runs when APIKey configured, got %d", getPartialRec.Code)
+	}
+
 	// 10. SSE Broker.Close unblocks subscribers & Metrics.RecordRun handles outage/cross-mode reset
 	ch := broker.Subscribe()
 	broker.Close()
