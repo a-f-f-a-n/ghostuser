@@ -7,6 +7,11 @@
   "expected": {
     "gate": "fail",
     "categories": ["accessibility"],
+    "codes": [
+      "A11Y_KEYBOARD_FOCUS_TRAP",
+      "A11Y_LOGIN_SUBMIT_UNREACHABLE",
+      "A11Y_WCAG_*"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

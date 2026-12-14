@@ -7,6 +7,19 @@
   "expected": {
     "gate": "fail",
     "categories": ["reliability"],
+    "codes": [
+      "RELIABILITY_MOBILE_HTTP_500",
+      "RELIABILITY_IDEMPOTENCY_500",
+      "RELIABILITY_IDOR_PROBE_5XX",
+      "RELIABILITY_CSRF_PROBE_5XX",
+      "RELIABILITY_PARALLEL_TRANSFER_REJECTED",
+      "RELIABILITY_STATEFUL_LIFECYCLE_FAILURE",
+      "RELIABILITY_BALANCE_READ_FAILED",
+      "RELIABILITY_OPTIMISTIC_LOCK_ERROR",
+      "RELIABILITY_OPTIMISTIC_LOCK_SETUP_FAILED",
+      "BOUNDARY_UNICODE_DST_5XX",
+      "SCHEMATHESIS_*"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

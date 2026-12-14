@@ -7,6 +7,11 @@
   "expected": {
     "gate": "fail",
     "categories": ["concurrency"],
+    "codes": [
+      "CONCURRENCY_TRANSFER_BALANCE_RACE",
+      "CONCURRENCY_TRANSFER_DOUBLE_SPEND",
+      "CONCURRENCY_OPTIMISTIC_LOCK_BYPASS"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

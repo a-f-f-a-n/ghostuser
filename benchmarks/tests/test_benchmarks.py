@@ -32,6 +32,8 @@ def test_all_benchmark_scenarios_load_and_cover_all_chaos_flags() -> None:
     assert "healthy" in names
     covered_flags: set[str] = set()
     for spec in specs:
+        if spec.expected.gate == "fail" and spec.expected.categories:
+            assert spec.expected.codes, f"scenario {spec.name} missing expected.codes"
         for flag, enabled in spec.chaos_flags.items():
             if enabled:
                 covered_flags.add(flag)
@@ -71,20 +73,26 @@ def test_evaluate_trial_healthy_and_fault_verdicts() -> None:
         name="idempotency",
         description="dup debit",
         chaos_flags={"idempotency_broken": True},
-        expected=ExpectedOutcome(gate="fail", categories=["idempotency"], severities=["critical"]),
+        expected=ExpectedOutcome(
+            gate="fail",
+            categories=["idempotency"],
+            codes=["IDEMPOTENCY_DUPLICATE_DEBIT"],
+            severities=["critical"],
+        ),
     )
     tp_res = evaluate_trial(
         idem_spec,
         {
             "id": "r3",
             "gate_passed": False,
-            "defects": [{"category": "idempotency", "severity": "critical"}],
+            "defects": [{"code": "IDEMPOTENCY_DUPLICATE_DEBIT", "category": "idempotency", "severity": "critical"}],
             "gate_report": {"passed": False, "reasons": ["1 new regression defect(s)"]},
             "duration_ms": 2000,
         },
         1,
     )
     assert tp_res.detected is True
+    assert tp_res.code_matched is True
     assert tp_res.false_negative is False
 
     wrong_cat = evaluate_trial(
@@ -92,7 +100,7 @@ def test_evaluate_trial_healthy_and_fault_verdicts() -> None:
         {
             "id": "r4",
             "gate_passed": False,
-            "defects": [{"category": "accessibility", "severity": "critical"}],
+            "defects": [{"code": "A11Y_KEYBOARD_FOCUS_TRAP", "category": "accessibility", "severity": "critical"}],
             "gate_report": {"passed": False, "reasons": ["wrong category"]},
             "duration_ms": 1900,
         },
@@ -101,13 +109,66 @@ def test_evaluate_trial_healthy_and_fault_verdicts() -> None:
     assert wrong_cat.detected is False
     assert wrong_cat.false_negative is True
     assert wrong_cat.category_matched is False
+    assert wrong_cat.code_matched is False
+
+    idor_spec = ScenarioSpec(
+        name="idor",
+        description="idor bypass",
+        chaos_flags={"idor_bypass": True},
+        expected=ExpectedOutcome(
+            gate="fail",
+            categories=["security"],
+            codes=["SECURITY_CROSS_TENANT_IDOR"],
+            severities=["critical"],
+        ),
+    )
+    wrong_code_same_cat = evaluate_trial(
+        idor_spec,
+        {
+            "id": "r4b",
+            "gate_passed": False,
+            "defects": [{"code": "SECURITY_REFLECTED_XSS", "category": "security", "severity": "critical"}],
+            "gate_report": {"passed": False, "reasons": ["wrong defect code in same category"]},
+            "duration_ms": 1800,
+        },
+        1,
+    )
+    assert wrong_code_same_cat.category_matched is True
+    assert wrong_code_same_cat.severity_matched is True
+    assert wrong_code_same_cat.code_matched is False
+    assert wrong_code_same_cat.detected is False
+
+    a11y_glob_spec = ScenarioSpec(
+        name="accessibility",
+        description="wcag glob",
+        chaos_flags={"a11y_breaks": True},
+        expected=ExpectedOutcome(
+            gate="fail",
+            categories=["accessibility"],
+            codes=["A11Y_WCAG_*"],
+            severities=["high"],
+        ),
+    )
+    glob_hit = evaluate_trial(
+        a11y_glob_spec,
+        {
+            "id": "r4c",
+            "gate_passed": False,
+            "defects": [{"code": "A11Y_WCAG_COLOR_CONTRAST", "category": "accessibility", "severity": "high"}],
+            "gate_report": {"passed": False, "reasons": ["wcag violation"]},
+            "duration_ms": 1700,
+        },
+        1,
+    )
+    assert glob_hit.code_matched is True
+    assert glob_hit.detected is True
 
     wrong_sev = evaluate_trial(
         idem_spec,
         {
             "id": "r5",
             "gate_passed": False,
-            "defects": [{"category": "idempotency", "severity": "low"}],
+            "defects": [{"code": "IDEMPOTENCY_DUPLICATE_DEBIT", "category": "idempotency", "severity": "low"}],
             "gate_report": {"passed": False, "reasons": ["severity mismatch"]},
             "duration_ms": 1800,
         },
@@ -121,7 +182,7 @@ def test_evaluate_trial_healthy_and_fault_verdicts() -> None:
         {
             "id": "r6",
             "gate_passed": True,
-            "defects": [{"category": "idempotency", "severity": "critical"}],
+            "defects": [{"code": "IDEMPOTENCY_DUPLICATE_DEBIT", "category": "idempotency", "severity": "critical"}],
             "gate_report": {"passed": True, "reasons": []},
             "duration_ms": 1500,
         },
@@ -239,7 +300,7 @@ def test_runner_end_to_end_with_mock_stack_and_cleanup_reset(tmp_path: Path) -> 
                             "status": "failed",
                             "gate_passed": False,
                             "duration_ms": 2100,
-                            "defects": [{"category": "idempotency", "severity": "critical"}],
+                            "defects": [{"code": "IDEMPOTENCY_DUPLICATE_DEBIT", "category": "idempotency", "severity": "critical"}],
                             "gate_report": {"passed": False, "reasons": ["1 new regression defect(s)"]},
                         },
                     )

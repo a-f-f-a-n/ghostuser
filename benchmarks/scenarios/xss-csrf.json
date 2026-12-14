@@ -7,6 +7,10 @@
   "expected": {
     "gate": "fail",
     "categories": ["security"],
+    "codes": [
+      "SECURITY_REFLECTED_XSS",
+      "SECURITY_CSRF_BYPASS"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

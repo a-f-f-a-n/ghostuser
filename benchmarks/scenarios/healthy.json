@@ -5,6 +5,7 @@
   "expected": {
     "gate": "pass",
     "categories": [],
+    "codes": [],
     "severities": [],
     "gate_reason_contains": []
   }

@@ -7,6 +7,14 @@
   "expected": {
     "gate": "fail",
     "categories": ["schema_drift"],
+    "codes": [
+      "SCHEMA_DRIFT_POST_ORDER",
+      "SCHEMA_DRIFT_GET_ORDER",
+      "SCHEMA_DRIFT_PATCH_ORDER",
+      "SCHEMA_DRIFT_LIST_ORDERS",
+      "SCHEMA_OPENAPI_METADATA_CONTRACT",
+      "SCHEMATHESIS_*"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

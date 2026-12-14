@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,6 +25,7 @@ KNOWN_CHAOS_FLAGS = frozenset(
 class ExpectedOutcome:
     gate: str  # "pass" | "fail"
     categories: list[str] = field(default_factory=list)
+    codes: list[str] = field(default_factory=list)
     severities: list[str] = field(default_factory=list)
     gate_reason_contains: list[str] = field(default_factory=list)
 
@@ -57,6 +59,8 @@ class TrialResult:
     observed_severities: list[str]
     gate_reasons: list[str]
     chaos_flags: dict[str, bool]
+    code_matched: bool = True
+    observed_codes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -144,6 +148,7 @@ def load_scenarios(scenarios_dir: Path, names: list[str] | None = None) -> list[
         expected = ExpectedOutcome(
             gate=gate,
             categories=_validate_str_list(exp_raw.get("categories"), f"{path.name}.expected.categories"),
+            codes=_validate_str_list(exp_raw.get("codes"), f"{path.name}.expected.codes"),
             severities=_validate_str_list(exp_raw.get("severities"), f"{path.name}.expected.severities"),
             gate_reason_contains=_validate_str_list(
                 exp_raw.get("gate_reason_contains"),
@@ -188,6 +193,9 @@ def evaluate_trial(scenario: ScenarioSpec, run_record: dict[str, Any], iteration
     observed_categories = sorted(
         {str(d.get("category", "")).strip().lower() for d in defects if isinstance(d, dict) and d.get("category")}
     )
+    observed_codes = sorted(
+        {str(d.get("code", "")).strip() for d in defects if isinstance(d, dict) and str(d.get("code", "")).strip()}
+    )
     observed_severities = sorted(
         {str(d.get("severity", "")).strip().lower() for d in defects if isinstance(d, dict) and d.get("severity")}
     )
@@ -198,11 +206,13 @@ def evaluate_trial(scenario: ScenarioSpec, run_record: dict[str, Any], iteration
         false_positive = not passed_expectation
         false_negative = False
         category_matched = len(defects) == 0
+        code_matched = len(defects) == 0
         severity_matched = len(defects) == 0
         reason_matched = gate_passed
     else:
         gate_matched = not gate_passed
         exp_cats = {c.lower() for c in scenario.expected.categories}
+        exp_codes = scenario.expected.codes
         exp_sevs = {s.lower() for s in scenario.expected.severities}
 
         if not exp_cats:
@@ -210,6 +220,13 @@ def evaluate_trial(scenario: ScenarioSpec, run_record: dict[str, Any], iteration
         else:
             category_matched = any(
                 isinstance(d, dict) and str(d.get("category", "")).strip().lower() in exp_cats for d in defects
+            )
+
+        if not exp_codes:
+            code_matched = True
+        else:
+            code_matched = any(
+                fnmatch.fnmatchcase(obs, pat) for obs in observed_codes for pat in exp_codes
             )
 
         if not exp_sevs:
@@ -231,7 +248,7 @@ def evaluate_trial(scenario: ScenarioSpec, run_record: dict[str, Any], iteration
             True if not needles else all(any(needle in r.lower() for r in reasons) for needle in needles)
         )
 
-        detected = gate_matched and category_matched and severity_matched and reason_matched
+        detected = gate_matched and category_matched and code_matched and severity_matched and reason_matched
         passed_expectation = detected
         false_negative = not detected
         false_positive = False
@@ -255,6 +272,8 @@ def evaluate_trial(scenario: ScenarioSpec, run_record: dict[str, Any], iteration
         observed_severities=observed_severities,
         gate_reasons=reasons,
         chaos_flags=dict(scenario.chaos_flags),
+        code_matched=code_matched,
+        observed_codes=observed_codes,
     )
 
 

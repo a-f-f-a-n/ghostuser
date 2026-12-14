@@ -7,6 +7,13 @@
   "expected": {
     "gate": "fail",
     "categories": ["visual_stability"],
+    "codes": [
+      "VISUAL_HORIZONTAL_OVERFLOW",
+      "VISUAL_BROKEN_IMAGE",
+      "VISUAL_CLS_BUDGET_EXCEEDED",
+      "VISUAL_RUNTIME_CONSOLE_ERROR",
+      "VISUAL_FAILED_ASSET_REQUEST"
+    ],
     "severities": ["critical", "high"],
     "gate_reason_contains": []
   }

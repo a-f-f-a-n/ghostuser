@@ -7,6 +7,11 @@
   "expected": {
     "gate": "fail",
     "categories": ["idempotency"],
+    "codes": [
+      "IDEMPOTENCY_DUPLICATE_DEBIT",
+      "IDEMPOTENCY_PARALLEL_DUPLICATE",
+      "IDEMPOTENCY_CONFLICT_NOT_ENFORCED"
+    ],
     "severities": ["critical"],
     "gate_reason_contains": []
   }

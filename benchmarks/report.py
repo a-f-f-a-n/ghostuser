@@ -80,8 +80,8 @@ def render_markdown(summary: BenchmarkSummary, metadata: dict[str, Any] | None =
             lines.append(
                 f"- **`{item.scenario}` (iter {item.iteration}, run `{item.run_id}`)**: "
                 f"expected_gate=`{item.expected_gate}`, gate_passed=`{item.gate_passed}`, "
-                f"categories={item.observed_categories}, severities={item.observed_severities}, "
-                f"reasons={item.gate_reasons}"
+                f"categories={item.observed_categories}, codes={item.observed_codes}, "
+                f"severities={item.observed_severities}, reasons={item.gate_reasons}"
             )
 
     return "\n".join(lines) + "\n"
