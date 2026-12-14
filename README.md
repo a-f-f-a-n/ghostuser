@@ -86,11 +86,11 @@ Baseline verification workflow on `http://localhost:8080`:
 
 | Check | Blocking Condition |
 | --- | --- |
-| Integrity & malformed input | Missing/`nil` run or zero persona + API results; invalid baseline metrics; `NaN`, `±Inf`, or negative durations, vitals, `console_errors`, or `schema_drift_count`; any failed step or status lacking a defect record |
-| Novel defects | Any normalized fingerprint absent from the `main` baseline (`known_fingerprints`) |
+| Integrity & malformed input | Empty, incomplete, or mismatched runner reports (`ValidatePersonasReport`/`ValidateAPISuiteReport`: missing `run_id`, `target_url`, or zero executed steps/results); missing/`nil` run; unrecognized statuses; invalid baselines or baseline DB lookup failure; `NaN`, `±Inf`, or negative durations, vitals, `console_errors`, or `schema_drift_count`; any failed component status or step (cannot be concealed by known defects) |
+| Novel & critical defects | Any normalized fingerprint absent from the `main` baseline (`known_fingerprints`), OR any `critical`-severity defect (severity floor blocks known criticals) |
 | Schema & accessibility | `schema_drift_count > 0`, or any new `critical` / `high` accessibility violation |
 | P95 step latency | `cur_p95 > 1.25 * base_p95 && (cur_p95 - base_p95) > 200ms` (`suite:api-fuzzer` filters out the aggregate `schemathesis_stateful_fuzz` loop via `ComputeEndpointP95Ms`) |
-| LCP | `LCP > 2500ms || (base_LCP > 0 && LCP > 1.25 * base_LCP && (LCP - base_LCP) > 150ms)` |
+| LCP | `LCP > 2500ms || (base_LCP > 0 && LCP > 1.25 * base_LCP && (LCP - base_LCP) > 150ms && LCP > 500ms)` |
 | CLS | `CLS > 0.10 || (base_CLS == 0 && CLS > 0.05) || (base_CLS > 0 && CLS > 1.25 * base_CLS && (CLS - base_CLS) > 0.02 && CLS > 0.05)` |
 | INP | `INP > 200ms` |
 | Console errors | `console_errors > base_console_errors` (or `> 0` when unbaselined) |

@@ -421,7 +421,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 			regressed := pr.Vitals.LCPMs > 2500
 			if hasBase && base.LCPMs > 0 {
 				deltaPct = ((pr.Vitals.LCPMs - base.LCPMs) / base.LCPMs) * 100
-				if pr.Vitals.LCPMs > base.LCPMs*1.25 && (pr.Vitals.LCPMs-base.LCPMs) > 150 {
+				if pr.Vitals.LCPMs > base.LCPMs*1.25 && (pr.Vitals.LCPMs-base.LCPMs) > 150 && pr.Vitals.LCPMs > 500 {
 					regressed = true
 				}
 			}
@@ -431,7 +431,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				BaselineValue: base.LCPMs,
 				CurrentValue:  pr.Vitals.LCPMs,
 				DeltaPercent:  math.Round(deltaPct*10) / 10,
-				ThresholdRule: "<= +25% (and >150ms delta) & <= 2500ms",
+				ThresholdRule: "<= +25% (and >150ms delta above 500ms) & <= 2500ms",
 				Regressed:     regressed,
 			})
 			if regressed {

@@ -644,3 +644,40 @@ func TestEvaluateGateFailedStepNotMaskedByKnownDefect(t *testing.T) {
 		t.Fatal("expected failed persona step/status not to be masked by attached baselined low defect")
 	}
 }
+
+func TestEvaluateGateLCPNoiseFloor(t *testing.T) {
+	makeRun := func(id string, lcp float64) models.RunRecord {
+		return models.RunRecord{
+			ID:     id,
+			Status: "passed",
+			PersonaResults: []models.PersonaRunResult{
+				{
+					Persona: "boundary-safety",
+					Status:  "passed",
+					Steps:   []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 50}},
+					Vitals:  models.WebVitals{LCPMs: lcp, LCPObserved: true},
+				},
+			},
+		}
+	}
+
+	// Sub-500ms jitter (164ms -> 336ms) stays well within good range and must pass
+	lowBase := []models.BaselineMetric{{Key: "persona:boundary-safety", Branch: "main", LCPMs: 164}}
+	jitterRun := makeRun("pr-lcp-jitter", 336)
+	if rep := EvaluateGate(&jitterRun, lowBase); !rep.Passed {
+		t.Fatalf("expected sub-500ms LCP jitter (164ms -> 336ms) to pass, got %v", rep.Reasons)
+	}
+
+	// Regression above 500ms noise floor (400ms -> 600ms, +50% and +200ms > 150ms) must fail
+	midBase := []models.BaselineMetric{{Key: "persona:boundary-safety", Branch: "main", LCPMs: 400}}
+	regRun := makeRun("pr-lcp-regressed", 600)
+	if rep := EvaluateGate(&regRun, midBase); rep.Passed {
+		t.Fatal("expected LCP regression 400ms -> 600ms (>500ms floor) to fail gate")
+	}
+
+	// Hard >2500ms absolute budget must fail regardless of baseline
+	hardFailRun := makeRun("pr-lcp-budget", 2600)
+	if rep := EvaluateGate(&hardFailRun, nil); rep.Passed {
+		t.Fatal("expected LCP > 2500ms to fail absolute budget even without baseline")
+	}
+}
