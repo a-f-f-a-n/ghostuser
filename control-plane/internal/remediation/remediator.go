@@ -6,16 +6,37 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/canary"
 )
+
+var (
+	containerNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	imageRefPattern      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$`)
+)
+
+func ValidateContainerName(name string) error {
+	if !containerNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid docker container or network name %q", name)
+	}
+	return nil
+}
+
+func ValidateImageRef(ref string) error {
+	if !imageRefPattern.MatchString(ref) {
+		return fmt.Errorf("invalid docker image reference %q", ref)
+	}
+	return nil
+}
 
 type Options struct {
 	ControlPlaneURL   string
@@ -406,6 +427,15 @@ func (r *Remediator) postRemediationEvent(ctx context.Context, opts Options, tri
 }
 
 func (r *Remediator) rollbackContainer(ctx context.Context, opts Options) error {
+	if err := ValidateContainerName(opts.TargetContainer); err != nil {
+		return err
+	}
+	if err := ValidateImageRef(opts.RollbackImage); err != nil {
+		return err
+	}
+	if opts.BindAddr != "" && net.ParseIP(opts.BindAddr) == nil {
+		return fmt.Errorf("invalid bind IP address %q", opts.BindAddr)
+	}
 	if _, err := r.ExecCmd(ctx, "docker", "image", "inspect", opts.RollbackImage); err != nil {
 		if out, pullErr := r.ExecCmd(ctx, "docker", "pull", opts.RollbackImage); pullErr != nil {
 			return fmt.Errorf("docker pull %s failed: %w (%s)", opts.RollbackImage, pullErr, strings.TrimSpace(string(out)))
@@ -424,6 +454,9 @@ func (r *Remediator) rollbackContainer(ctx context.Context, opts Options) error 
 			netName := strings.TrimSpace(line)
 			if netName == "" {
 				continue
+			}
+			if err := ValidateContainerName(netName); err != nil {
+				return err
 			}
 			if firstNet == "" {
 				firstNet = netName
@@ -534,6 +567,17 @@ func (r *Remediator) Run(ctx context.Context) (Result, error) {
 	opts := r.normalize()
 	if err := ValidatePolicy(opts.Policy); err != nil {
 		return Result{}, err
+	}
+	if err := ValidateContainerName(opts.TargetContainer); err != nil {
+		return Result{}, err
+	}
+	if opts.RollbackImage != "" {
+		if err := ValidateImageRef(opts.RollbackImage); err != nil {
+			return Result{}, err
+		}
+	}
+	if opts.BindAddr != "" && net.ParseIP(opts.BindAddr) == nil {
+		return Result{}, fmt.Errorf("invalid bind IP address %q", opts.BindAddr)
 	}
 
 	fmt.Fprintf(r.Out, "[remediate] Checking canary status at %s/api/v1/canary/status\n", opts.ControlPlaneURL)

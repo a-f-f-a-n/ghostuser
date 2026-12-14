@@ -369,3 +369,57 @@ func TestRemediatorFlows(t *testing.T) {
 		t.Fatalf("expected 2 probes & recovered record, probes=%d rems=%+v", probeCalls.Load(), remediations)
 	}
 }
+
+func TestValidateContainerAndImageArgs(t *testing.T) {
+	if err := ValidateContainerName("ghostuser-demo-target-1"); err != nil {
+		t.Fatalf("expected valid container name, got %v", err)
+	}
+	if err := ValidateImageRef("ghcr.io/a-f-f-a-n/demo-target:v1.0.0"); err != nil {
+		t.Fatalf("expected valid image ref, got %v", err)
+	}
+	if err := ValidateImageRef("registry:5000/org/img@sha256:abcdef0123456789"); err != nil {
+		t.Fatalf("expected valid digest image ref, got %v", err)
+	}
+
+	for _, bad := range []string{"", "-f", "--privileged", "../etc", "bad name", "-leading"} {
+		if err := ValidateContainerName(bad); err == nil {
+			t.Fatalf("expected ValidateContainerName(%q) to fail", bad)
+		}
+	}
+	for _, bad := range []string{"", "-v", "--rm", "bad image", "img;rm -rf /", "/abs"} {
+		if err := ValidateImageRef(bad); err == nil {
+			t.Fatalf("expected ValidateImageRef(%q) to fail", bad)
+		}
+	}
+
+	execCalled := false
+	rem := NewRemediator(Options{
+		TargetContainer: "--privileged",
+		RollbackImage:   "demo:v1",
+	})
+	rem.ExecCmd = func(context.Context, string, ...string) ([]byte, error) {
+		execCalled = true
+		return nil, nil
+	}
+	if _, err := rem.Run(context.Background()); err == nil {
+		t.Fatal("expected Remediator.Run to reject flag-like TargetContainer")
+	}
+	if execCalled {
+		t.Fatal("expected ExecCmd not to run on invalid container name")
+	}
+
+	remImg := NewRemediator(Options{
+		TargetContainer: "demo-target",
+		RollbackImage:   "-v=/etc:/etc",
+	})
+	remImg.ExecCmd = func(context.Context, string, ...string) ([]byte, error) {
+		execCalled = true
+		return nil, nil
+	}
+	if _, err := remImg.Run(context.Background()); err == nil {
+		t.Fatal("expected Remediator.Run to reject flag-like RollbackImage")
+	}
+	if execCalled {
+		t.Fatal("expected ExecCmd not to run on invalid rollback image")
+	}
+}

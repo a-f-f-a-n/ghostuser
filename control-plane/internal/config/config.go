@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,11 +19,12 @@ type Config struct {
 	CanaryEnabled           bool
 	CanaryInterval          time.Duration
 	CanaryFailureThreshold  int
-	WebhookURL             string
-	WebhookSecret          string
-	APIKey                 string
-	ControlPlaneURL        string
-	ArtifactsRetentionRuns int
+	WebhookURL              string
+	WebhookSecret           string
+	APIKey                  string
+	ControlPlaneURL         string
+	ArtifactsRetentionRuns  int
+	AllowTargetResetData    bool
 }
 
 func Load() Config {
@@ -47,7 +49,7 @@ func Load() Config {
 		ArtifactsDir:           getEnv("ARTIFACTS_DIR", "/data/artifacts"),
 		OTLPEndpoint:           os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 		JaegerUIURL:            getEnv("JAEGER_UI_URL", "http://localhost:16686"),
-		CanaryEnabled:          getEnv("CANARY_ENABLED", "false") == "true",
+		CanaryEnabled:          envBool("CANARY_ENABLED", false),
 		CanaryInterval:         interval,
 		CanaryFailureThreshold: threshold,
 		WebhookURL:             os.Getenv("WEBHOOK_URL"),
@@ -55,6 +57,22 @@ func Load() Config {
 		APIKey:                 os.Getenv("CONTROL_PLANE_API_KEY"),
 		ControlPlaneURL:        getEnv("CONTROL_PLANE_URL", "http://control-plane:8080"),
 		ArtifactsRetentionRuns: retention,
+		AllowTargetResetData:   envBool("ALLOW_TARGET_RESET_DATA", false),
+	}
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	switch strings.ToLower(v) {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	default:
+		return fallback
 	}
 }
 

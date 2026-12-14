@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -102,9 +103,18 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 		opts.Mode = models.ModeFull
 	}
 
-	// Reset target test balances/orders cleanly before probe while keeping chaos flags intact
-	if resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil); reqErr == nil {
-		if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
+	// Reset target test balances/orders cleanly before probe only when explicitly opted in (demo-target fixture)
+	if o.cfg.AllowTargetResetData {
+		resetURL := strings.TrimRight(o.cfg.TargetURL, "/") + "/api/reset-data"
+		resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, resetURL, nil)
+		if reqErr != nil {
+			log.Printf("warning: build reset-data request for %s: %v", resetURL, reqErr)
+		} else if rResp, rErr := o.controlClient.Do(resetReq); rErr != nil {
+			log.Printf("warning: POST %s failed: %v", resetURL, rErr)
+		} else {
+			if rResp.StatusCode >= 300 {
+				log.Printf("warning: POST %s returned HTTP %d", resetURL, rResp.StatusCode)
+			}
 			rResp.Body.Close()
 		}
 	}

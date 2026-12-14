@@ -112,6 +112,7 @@ services:
       WEBHOOK_URL: ${WEBHOOK_URL:-http://127.0.0.1:8080/api/v1/webhook/test-receiver}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-ghostuser-sre-webhook-secret-2026}
       CONTROL_PLANE_API_KEY: "${CONTROL_PLANE_API_KEY:-}"
+      ALLOW_TARGET_RESET_DATA: "${ALLOW_TARGET_RESET_DATA:-true}"
     volumes:
       - ghostuser_artifacts:/data/artifacts
     ports:
