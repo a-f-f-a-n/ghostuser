@@ -172,12 +172,12 @@ async def run_security_checks(
 
     # 3. Pagination & filter boundary safety
     t2 = time.monotonic()
-    boundary_cases = [
-        ("limit=-1", {"limit": "-1"}, 400),
-        ("limit=999999", {"limit": "999999"}, 400),
-        ("offset=-5", {"offset": "-5"}, 400),
-        ("status=INVALID", {"status": "INVALID"}, 400),
-        ("q_sqli", {"q": "' OR '1'='1"}, 200),
+    boundary_cases: list[tuple[str, dict[str, str], set[int]]] = [
+        ("limit=-1", {"limit": "-1"}, {400}),
+        ("limit=999999", {"limit": "999999"}, {400}),
+        ("offset=-5", {"offset": "-5"}, {400}),
+        ("status=INVALID", {"status": "INVALID"}, {400}),
+        ("q_sqli", {"q": "' OR '1'='1"}, {200, 400, 403, 422}),
     ]
     boundary_resps = await asyncio.gather(
         *[
@@ -187,10 +187,8 @@ async def run_security_checks(
     )
     boundary_failures: list[str] = []
     sqli_leaked = False
-    for (label, _, expected), resp in zip(boundary_cases, boundary_resps, strict=True):
-        bad_400 = expected == 400 and resp.status_code != 400
-        bad_200 = expected == 200 and resp.status_code != 200
-        if resp.status_code >= 500 or bad_400 or bad_200:
+    for (label, _, expected_statuses), resp in zip(boundary_cases, boundary_resps, strict=True):
+        if resp.status_code >= 500 or resp.status_code not in expected_statuses:
             boundary_failures.append(f"{label}->{resp.status_code}")
         elif label == "q_sqli" and resp.status_code == 200:
             try:

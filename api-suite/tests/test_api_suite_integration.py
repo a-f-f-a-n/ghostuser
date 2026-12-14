@@ -14,6 +14,7 @@ class _MockTargetState:
     idor_bypass: bool = False
     idor_not_found: bool = False
     sqli_leak: bool = False
+    sqli_status: int | None = None
     patch_force_409: bool = False
     idem_force_429: bool = False
     skip_trace_echo: bool = False
@@ -192,6 +193,9 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                     or "status=INVALID" in self.path
                 ):
                     self._json(400, {"error": "bad_request", "message": "invalid query"})
+                    return
+                if "q=" in self.path and state.sqli_status is not None:
+                    self._json(state.sqli_status, {"error": "blocked", "message": "sqli rejected or error"})
                     return
                 if "q=" in self.path and state.sqli_leak:
                     items = list(state.orders.values())
@@ -419,6 +423,38 @@ def test_migrated_contract_checks_traceparent_idem_conflict_and_spec_metadata() 
             )
             assert any(s.step_name == "openapi_spec_metadata_contract" and s.status == "failed" for s in schema_steps)
             assert any(d.code == "SCHEMA_OPENAPI_METADATA_CONTRACT" for d in schema_defects)
+
+    try:
+        asyncio.run(_run_cases())
+    finally:
+        server.shutdown()
+
+
+def test_sqli_probe_accepts_waf_and_validation_rejections_fails_500() -> None:
+    import httpx
+
+    from ghostuser_api.security_checks import run_security_checks
+    from ghostuser_api.tracing import parse_or_create_trace_context
+
+    state = _MockTargetState()
+    server, port = _start_mock_target(state)
+    base_url = f"http://127.0.0.1:{port}"
+    trace_ctx = parse_or_create_trace_context()
+
+    async def _run_cases() -> None:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for allowed_status in (400, 403, 422):
+                state.sqli_status = allowed_status
+                steps, defects = await run_security_checks(client, base_url, "tok-alice", trace_ctx)
+                step_map = {s.step_name: s.status for s in steps}
+                assert step_map["pagination_filter_boundaries"] == "passed"
+                assert not defects, f"unexpected defects for status {allowed_status}: {defects}"
+
+            state.sqli_status = 500
+            steps_500, defects_500 = await run_security_checks(client, base_url, "tok-alice", trace_ctx)
+            step_map_500 = {s.step_name: s.status for s in steps_500}
+            assert step_map_500["pagination_filter_boundaries"] == "failed"
+            assert any(d.code == "FUNCTIONAL_BOUNDARY_VALIDATION" for d in defects_500)
 
     try:
         asyncio.run(_run_cases())
