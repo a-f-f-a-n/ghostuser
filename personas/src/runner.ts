@@ -85,6 +85,22 @@ export async function closeSharedBrowser(): Promise<void> {
 }
 
 const BALANCE_MUTATING_PERSONAS = new Set<PersonaName>(['subway-tunnel', 'race-auth']);
+const VITALS_SENSITIVE_PERSONAS = new Set<PersonaName>(['visual-stability']);
+
+export function partitionPersonasForExecution(requested: PersonaName[]): {
+  isolated: PersonaName[];
+  mutating: PersonaName[];
+  vitalsSensitive: PersonaName[];
+} {
+  const mutating = requested.filter((p) => BALANCE_MUTATING_PERSONAS.has(p));
+  const vitalsSensitive = requested.filter(
+    (p) => !BALANCE_MUTATING_PERSONAS.has(p) && VITALS_SENSITIVE_PERSONAS.has(p),
+  );
+  const isolated = requested.filter(
+    (p) => !BALANCE_MUTATING_PERSONAS.has(p) && !VITALS_SENSITIVE_PERSONAS.has(p),
+  );
+  return { isolated, mutating, vitalsSensitive };
+}
 
 export async function executePersonasRun(
   req: RunRequest,
@@ -163,8 +179,7 @@ export async function executePersonasRun(
   };
 
   try {
-    const mutating = requested.filter((p) => BALANCE_MUTATING_PERSONAS.has(p));
-    const isolated = requested.filter((p) => !BALANCE_MUTATING_PERSONAS.has(p));
+    const { isolated, mutating, vitalsSensitive } = partitionPersonasForExecution(requested);
 
     const runMutatingLane = async () => {
       for (const persona of mutating) {
@@ -186,6 +201,10 @@ export async function executePersonasRun(
     };
 
     await Promise.all([runMutatingLane(), runIsolatedLane()]);
+
+    for (const persona of vitalsSensitive) {
+      await runSinglePersona(persona);
+    }
   } finally {
     await Promise.allSettled(spanPromises);
     if (ownBrowser) {

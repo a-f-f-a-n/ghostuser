@@ -12,7 +12,9 @@ import {
 } from '../src/personas/shared';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
+import { partitionPersonasForExecution } from '../src/runner';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
+import { ALL_PERSONAS } from '../src/types';
 
 describe('GhostUser Personas Engine Unit Tests', () => {
   it('generates and propagates valid W3C traceparent headers and rejects all-zero IDs', () => {
@@ -214,5 +216,12 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(shouldAttachTraceparent('https://cdn.thirdparty.test/lib.js', 'http://127.0.0.1:3000')).toBe(false);
     expect(shouldAttachTraceparent('data:text/plain,hello', 'http://127.0.0.1:3000')).toBe(false);
     expect(shouldAttachTraceparent('not-a-url', 'http://127.0.0.1:3000')).toBe(false);
+  });
+
+  it('partitions vitals-sensitive visual-stability outside parallel and mutating pools', () => {
+    const { isolated, mutating, vitalsSensitive } = partitionPersonasForExecution(ALL_PERSONAS);
+    expect(mutating).toEqual(['subway-tunnel', 'race-auth']);
+    expect(isolated).toEqual(['keyboard-a11y', 'boundary-safety']);
+    expect(vitalsSensitive).toEqual(['visual-stability']);
   });
 });
