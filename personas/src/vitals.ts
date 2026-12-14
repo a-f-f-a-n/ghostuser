@@ -3,13 +3,21 @@ import type { WebVitals } from './types';
 
 export const WEB_VITALS_INIT_SCRIPT = `
 (() => {
-  window.__ghostuserVitals = { lcp_ms: 0, cls: 0, inp_ms: 0 };
+  window.__ghostuserVitals = {
+    lcp_ms: 0,
+    cls: 0,
+    inp_ms: 0,
+    lcp_observed: false,
+    cls_observed: false,
+    inp_observed: false,
+  };
   try {
     new PerformanceObserver((list) => {
       const entries = list.getEntries();
       const last = entries[entries.length - 1];
       if (last) {
         window.__ghostuserVitals.lcp_ms = Math.round(last.startTime);
+        window.__ghostuserVitals.lcp_observed = true;
       }
     }).observe({ type: 'largest-contentful-paint', buffered: true });
   } catch {}
@@ -21,6 +29,7 @@ export const WEB_VITALS_INIT_SCRIPT = `
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         if (!entry.hadRecentInput) {
+          window.__ghostuserVitals.cls_observed = true;
           if (sessionVal > 0 && entry.startTime - prevTime < 1000 && entry.startTime - sessionStart < 5000) {
             sessionVal += entry.value;
           } else {
@@ -39,8 +48,11 @@ export const WEB_VITALS_INIT_SCRIPT = `
   try {
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
-        if (entry.interactionId && entry.interactionId > 0 && entry.duration > window.__ghostuserVitals.inp_ms) {
-          window.__ghostuserVitals.inp_ms = Math.round(entry.duration);
+        if (entry.interactionId && entry.interactionId > 0) {
+          window.__ghostuserVitals.inp_observed = true;
+          if (entry.duration > window.__ghostuserVitals.inp_ms) {
+            window.__ghostuserVitals.inp_ms = Math.round(entry.duration);
+          }
         }
       }
     }).observe({ type: 'event', buffered: true, durationThreshold: 16 });
@@ -51,12 +63,13 @@ export const WEB_VITALS_INIT_SCRIPT = `
 export async function collectWebVitals(page: Page): Promise<WebVitals> {
   const vitals = await page.evaluate(() => {
     const v = (window as unknown as { __ghostuserVitals?: WebVitals }).__ghostuserVitals;
-    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-    const fallbackLcp = nav ? Math.round(nav.domContentLoadedEventEnd) : 0;
     return {
-      lcp_ms: v && v.lcp_ms > 0 ? v.lcp_ms : fallbackLcp,
-      cls: v ? v.cls : 0,
-      inp_ms: v ? v.inp_ms : 0,
+      lcp_ms: v && v.lcp_observed ? Math.round(v.lcp_ms) : 0,
+      cls: v && v.cls_observed ? v.cls : 0,
+      inp_ms: v && v.inp_observed ? Math.round(v.inp_ms) : 0,
+      lcp_observed: Boolean(v?.lcp_observed),
+      cls_observed: Boolean(v?.cls_observed),
+      inp_observed: Boolean(v?.inp_observed),
     };
   });
   return vitals;

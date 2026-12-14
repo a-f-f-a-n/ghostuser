@@ -51,9 +51,12 @@ type DefectFinding struct {
 }
 
 type WebVitals struct {
-	LCPMs float64 `json:"lcp_ms"`
-	CLS   float64 `json:"cls"`
-	INPMs float64 `json:"inp_ms"`
+	LCPMs       float64 `json:"lcp_ms"`
+	CLS         float64 `json:"cls"`
+	INPMs       float64 `json:"inp_ms"`
+	LCPObserved bool    `json:"lcp_observed,omitempty"`
+	CLSObserved bool    `json:"cls_observed,omitempty"`
+	INPObserved bool    `json:"inp_observed,omitempty"`
 }
 
 type PersonaRunResult struct {

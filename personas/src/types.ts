@@ -162,6 +162,9 @@ export interface WebVitals {
   lcp_ms: number;
   cls: number;
   inp_ms: number;
+  lcp_observed?: boolean;
+  cls_observed?: boolean;
+  inp_observed?: boolean;
 }
 
 export interface PersonaRunResult {

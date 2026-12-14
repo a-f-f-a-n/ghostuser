@@ -15,6 +15,7 @@ import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { partitionPersonasForExecution } from '../src/runner';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
 import { ALL_PERSONAS } from '../src/types';
+import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../src/vitals';
 
 describe('GhostUser Personas Engine Unit Tests', () => {
   it('generates and propagates valid W3C traceparent headers and rejects all-zero IDs', () => {
@@ -223,5 +224,62 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(mutating).toEqual(['subway-tunnel', 'race-auth']);
     expect(isolated).toEqual(['keyboard-a11y', 'boundary-safety']);
     expect(vitalsSensitive).toEqual(['visual-stability']);
+  });
+
+  it('does not fall back to domContentLoadedEventEnd and exposes Web Vitals observation flags', async () => {
+    expect(WEB_VITALS_INIT_SCRIPT).not.toContain('domContentLoadedEventEnd');
+    expect(collectWebVitals.toString()).not.toContain('domContentLoadedEventEnd');
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        __ghostuserVitals: {
+          lcp_ms: 0,
+          cls: 0,
+          inp_ms: 0,
+          lcp_observed: false,
+          cls_observed: false,
+          inp_observed: false,
+        },
+      };
+      const fakePage = {
+        evaluate: async <T>(fn: () => T) => fn(),
+      } as unknown as Parameters<typeof collectWebVitals>[0];
+      const unobserved = await collectWebVitals(fakePage);
+      expect(unobserved).toEqual({
+        lcp_ms: 0,
+        cls: 0,
+        inp_ms: 0,
+        lcp_observed: false,
+        cls_observed: false,
+        inp_observed: false,
+      });
+
+      (globalThis as { window?: unknown }).window = {
+        __ghostuserVitals: {
+          lcp_ms: 842.4,
+          cls: 0.012,
+          inp_ms: 48.2,
+          lcp_observed: true,
+          cls_observed: true,
+          inp_observed: true,
+        },
+      };
+      const observed = await collectWebVitals(fakePage);
+      expect(observed).toEqual({
+        lcp_ms: 842,
+        cls: 0.012,
+        inp_ms: 48,
+        lcp_observed: true,
+        cls_observed: true,
+        inp_observed: true,
+      });
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });
