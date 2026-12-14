@@ -241,8 +241,18 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer persistCancel()
 
-	baselines, _ := o.store.ListBaselines(persistCtx, "main")
-	run.GateReport = triage.EvaluateGate(&run, baselines)
+	baselines, baseErr := o.store.ListBaselines(persistCtx, "main")
+	if baseErr != nil {
+		log.Printf("warning: baseline lookup failed for run %s: %v", runID, baseErr)
+		run.GateReport = triage.EvaluateGate(&run, nil)
+		run.GateReport.Passed = false
+		run.GateReport.Reasons = append(
+			[]string{fmt.Sprintf("baseline lookup unavailable: %v", baseErr)},
+			run.GateReport.Reasons...,
+		)
+	} else {
+		run.GateReport = triage.EvaluateGate(&run, baselines)
+	}
 	run.GatePassed = run.GateReport.Passed
 	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil && run.GatePassed && !hasFailedComponent(run) {
 		run.Status = "passed"

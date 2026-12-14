@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -248,5 +249,73 @@ func TestPruneOldArtifactsAbortsOnBaselineLookupError(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(tmpDir, id)); err != nil {
 			t.Fatalf("expected artifact dir %s to be preserved when ListBaselines errors: %v", id, err)
 		}
+	}
+}
+
+func TestTriggerRunFailsClosedOnBaselineLookupError(t *testing.T) {
+	ctx := context.Background()
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.PersonasRunnerResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "passed",
+			DurationMs: 20,
+			Results: []models.PersonaRunResult{
+				{
+					Persona: "subway-tunnel",
+					Status:  "passed",
+					Steps:   []models.StepResult{{Persona: "subway-tunnel", StepName: "load", Status: "passed", DurationMs: 20}},
+				},
+			},
+		})
+	}))
+	defer personasSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.APISuiteResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "passed",
+			DurationMs: 15,
+			Steps:      []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 15}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	baseStore := db.NewMemoryStore()
+	defer baseStore.Close()
+	wrapped := &failingBaselineStore{
+		MemoryStore:      baseStore,
+		listBaselinesErr: errors.New("connection refused"),
+	}
+
+	orch := New(config.Config{
+		TargetURL:              targetSrv.URL,
+		PersonasURL:            personasSrv.URL,
+		APISuiteURL:            apiSrv.URL,
+		ArtifactsDir:           t.TempDir(),
+		ArtifactsRetentionRuns: 10,
+	}, wrapped, nil, nil)
+
+	res, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil {
+		t.Fatalf("TriggerRun failed: %v", err)
+	}
+	if res.GatePassed || res.Status != "failed" {
+		t.Fatalf("expected gate and run to fail closed on ListBaselines error, got status=%q gate=%v", res.Status, res.GatePassed)
+	}
+	if len(res.GateReport.Reasons) == 0 || !strings.Contains(res.GateReport.Reasons[0], "baseline lookup unavailable") {
+		t.Fatalf("expected baseline lookup unavailable reason first, got %v", res.GateReport.Reasons)
 	}
 }
