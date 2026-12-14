@@ -10,13 +10,19 @@ WEBHOOK_URL="${WEBHOOK_URL:-${CONTROL_PLANE_URL}/api/v1/webhook/test-receiver}"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:-ghostuser-sre-webhook-secret-2026}"
 CONTROL_PLANE_API_KEY="${CONTROL_PLANE_API_KEY:-}"
 ROLLBACK_IMAGE="${ROLLBACK_IMAGE:-}"
+CIRCUIT_BREAKER_STATE_FILE="${CIRCUIT_BREAKER_STATE_FILE:-/tmp/ghostuser-incidents/circuit_breaker.json}"
+CIRCUIT_BREAKER_MAX_FAILURES="${CIRCUIT_BREAKER_MAX_FAILURES:-3}"
+CIRCUIT_BREAKER_WINDOW_SECONDS="${CIRCUIT_BREAKER_WINDOW_SECONDS:-900}"
+CIRCUIT_BREAKER_COOLDOWN_SECONDS="${CIRCUIT_BREAKER_COOLDOWN_SECONDS:-300}"
 
 DRY_RUN=false
 RESET_DEMO_CHAOS=false
+BYPASS_CIRCUIT_BREAKER=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
     --reset-demo-chaos) RESET_DEMO_CHAOS=true ;;
+    --force|--bypass-circuit-breaker) BYPASS_CIRCUIT_BREAKER=true ;;
     *)
       echo "Unknown argument: $arg" >&2
       exit 2
@@ -47,6 +53,39 @@ fi
 if [ "${CONSECUTIVE}" -lt "${FAILURE_THRESHOLD}" ]; then
   echo "[auto_remediate] Consecutive failures (${CONSECUTIVE}) < threshold (${FAILURE_THRESHOLD}); no remediation required."
   exit 0
+fi
+
+CB_COMMON_ARGS=(
+  --state-file "${CIRCUIT_BREAKER_STATE_FILE}"
+  --max-failures "${CIRCUIT_BREAKER_MAX_FAILURES}"
+  --window-seconds "${CIRCUIT_BREAKER_WINDOW_SECONDS}"
+  --cooldown-seconds "${CIRCUIT_BREAKER_COOLDOWN_SECONDS}"
+)
+
+if [ "${DRY_RUN}" = "true" ]; then
+  CB_STATUS="$("${PYTHON_BIN}" "${SCRIPT_DIR}/circuit_breaker.py" status "${CB_COMMON_ARGS[@]}")"
+  echo "[auto_remediate] [DRY-RUN] Circuit breaker status: ${CB_STATUS}"
+elif [ "${BYPASS_CIRCUIT_BREAKER}" != "true" ]; then
+  CB_RC=0
+  CB_OUT="$("${PYTHON_BIN}" "${SCRIPT_DIR}/circuit_breaker.py" check "${CB_COMMON_ARGS[@]}")" || CB_RC=$?
+  if [ "${CB_RC}" -eq 3 ]; then
+    echo "[auto_remediate] Circuit breaker is OPEN; suppressing automatic remediation to prevent restart loops: ${CB_OUT}"
+    WEBHOOK_SECRET="${WEBHOOK_SECRET}" "${PYTHON_BIN}" "${SCRIPT_DIR}/webhook_alert.py" \
+      --url "${WEBHOOK_URL}" \
+      --event "sre_remediation_circuit_open" --severity "critical" \
+      --summary "Auto-remediation suppressed by open circuit breaker (consecutive=${CONSECUTIVE})" \
+      --trace-id "${TRACE_ID}" --failures "${CONSECUTIVE}" \
+      || echo "[auto_remediate] Warning: webhook alert delivery failed" >&2
+    SUPPRESS_PAYLOAD="$("${PYTHON_BIN}" -c 'import json, sys; print(json.dumps({"trigger": sys.argv[1], "action": sys.argv[2], "outcome": sys.argv[3], "detail": sys.argv[4], "trace_id": sys.argv[5]}))' \
+      "canary_consecutive_failures_${CONSECUTIVE}" "suppressed_by_circuit_breaker" "circuit_open" "${CB_OUT}" "${TRACE_ID}")"
+    curl -fsS -X POST "${CURL_AUTH_ARGS[@]}" "${CONTROL_PLANE_URL}/api/v1/remediations" \
+      -H "Content-Type: application/json" \
+      -d "${SUPPRESS_PAYLOAD}" >/dev/null || true
+    exit 3
+  elif [ "${CB_RC}" -ne 0 ]; then
+    echo "[auto_remediate] Circuit breaker check failed (exit ${CB_RC}): ${CB_OUT}" >&2
+    exit "${CB_RC}"
+  fi
 fi
 
 echo "[auto_remediate] Threshold reached (${CONSECUTIVE} >= ${FAILURE_THRESHOLD}). Capturing diagnostics..."
@@ -139,8 +178,11 @@ else
     RECOVERY_OK="false"
   fi
 
-  OUTCOME="recovered"
-  if [ "${RECOVERY_OK}" != "true" ]; then
+  if [ "${RECOVERY_OK}" = "true" ]; then
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/circuit_breaker.py" record --outcome success "${CB_COMMON_ARGS[@]}" >/dev/null || true
+    OUTCOME="recovered"
+  else
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/circuit_breaker.py" record --outcome failure "${CB_COMMON_ARGS[@]}" >/dev/null || true
     OUTCOME="escalated"
   fi
 
