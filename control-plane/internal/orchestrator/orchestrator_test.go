@@ -719,4 +719,46 @@ func TestTriggerRunFailsOnFailedAggregatePersonasStatus(t *testing.T) {
 	}
 }
 
+func TestResetChaosFlagsRespectsAllowTargetResetData(t *testing.T) {
+	ctx := context.Background()
+	var resetDataCalls atomic.Int32
+	var chaosResetCalls atomic.Int32
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/chaos/reset":
+			chaosResetCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"idempotency_broken":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/reset-data":
+			resetDataCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"reset":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer targetSrv.Close()
+
+	store := db.NewMemoryStore()
+	defer store.Close()
+
+	orchSafe := New(config.Config{TargetURL: targetSrv.URL, AllowTargetResetData: false}, store, nil, nil)
+	if _, err := orchSafe.ResetChaosFlags(ctx); err != nil {
+		t.Fatalf("ResetChaosFlags safe failed: %v", err)
+	}
+	if chaosResetCalls.Load() != 1 || resetDataCalls.Load() != 0 {
+		t.Fatalf("expected chaosReset=1 resetData=0 when AllowTargetResetData=false, got chaos=%d data=%d", chaosResetCalls.Load(), resetDataCalls.Load())
+	}
+
+	orchDemo := New(config.Config{TargetURL: targetSrv.URL, AllowTargetResetData: true}, store, nil, nil)
+	if _, err := orchDemo.ResetChaosFlags(ctx); err != nil {
+		t.Fatalf("ResetChaosFlags demo failed: %v", err)
+	}
+	if chaosResetCalls.Load() != 2 || resetDataCalls.Load() != 1 {
+		t.Fatalf("expected chaosReset=2 resetData=1 when AllowTargetResetData=true, got chaos=%d data=%d", chaosResetCalls.Load(), resetDataCalls.Load())
+	}
+}
+
+
 

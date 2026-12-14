@@ -534,8 +534,17 @@ func (o *Orchestrator) ResetChaosFlags(ctx context.Context) (models.ChaosFlags, 
 		return flags, err
 	}
 
-	if resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.cfg.TargetURL, "/")+"/api/reset-data", nil); reqErr == nil {
-		if rResp, rErr := o.controlClient.Do(resetReq); rErr == nil {
+	if o.cfg.AllowTargetResetData {
+		resetURL := strings.TrimRight(o.cfg.TargetURL, "/") + "/api/reset-data"
+		resetReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, resetURL, nil)
+		if reqErr != nil {
+			log.Printf("warning: build reset-data request for %s: %v", resetURL, reqErr)
+		} else if rResp, rErr := o.controlClient.Do(resetReq); rErr != nil {
+			log.Printf("warning: POST %s failed: %v", resetURL, rErr)
+		} else {
+			if rResp.StatusCode >= 300 {
+				log.Printf("warning: POST %s returned HTTP %d", resetURL, rResp.StatusCode)
+			}
 			rResp.Body.Close()
 		}
 	}

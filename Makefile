@@ -1,7 +1,10 @@
-.PHONY: up down logs ps test test-ts test-py test-runbooks test-benchmarks test-go benchmark remediate
+.PHONY: up up-demo down logs ps test test-ts test-py test-runbooks test-benchmarks test-go benchmark remediate
 
 up:
 	docker compose up --build -d
+
+up-demo:
+	docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build -d
 
 down:
 	docker compose down -v
@@ -33,7 +36,7 @@ test-go:
 	cd control-plane && npm run css && templ generate && go vet ./... && go test -race ./...
 
 benchmark:
-	uv run --project api-suite python benchmarks/runner.py --iterations 1
+	uv run --project api-suite python benchmarks/runner.py --iterations 1 --allow-target-reset-data
 
 remediate:
 	./runbooks/auto_remediate.sh

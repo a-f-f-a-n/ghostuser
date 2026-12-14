@@ -67,14 +67,34 @@ def _current_git_commit() -> str:
         return ""
 
 
-def _reset_target_state(cp_url: str, target_url: str, *, api_key: str, timeout: float) -> None:
+def _reset_target_state(
+    cp_url: str,
+    target_url: str,
+    *,
+    api_key: str,
+    timeout: float,
+    allow_target_reset_data: bool = False,
+) -> None:
     _request_json(f"{cp_url}/api/v1/chaos/reset", method="POST", api_key=api_key, timeout=timeout)
-    _request_json(f"{target_url}/api/reset-data", method="POST", timeout=timeout)
+    if allow_target_reset_data:
+        _request_json(f"{target_url}/api/reset-data", method="POST", timeout=timeout)
 
 
-def _best_effort_reset(cp_url: str, target_url: str, *, api_key: str) -> None:
+def _best_effort_reset(
+    cp_url: str,
+    target_url: str,
+    *,
+    api_key: str,
+    allow_target_reset_data: bool = False,
+) -> None:
     try:
-        _reset_target_state(cp_url, target_url, api_key=api_key, timeout=15.0)
+        _reset_target_state(
+            cp_url,
+            target_url,
+            api_key=api_key,
+            timeout=15.0,
+            allow_target_reset_data=allow_target_reset_data,
+        )
     except RuntimeError as exc:
         print(f"[benchmark] warning: cleanup reset failed: {exc}", file=sys.stderr)
 
@@ -89,6 +109,7 @@ def run_benchmark(
     skip_baseline_bootstrap: bool = False,
     timeout: float = 300.0,
     api_key: str = "",
+    allow_target_reset_data: bool = False,
 ) -> tuple[dict[str, Any], str, str, bool]:
     if iterations < 1:
         raise ValueError(f"iterations must be >= 1, got {iterations}")
@@ -105,7 +126,13 @@ def run_benchmark(
     try:
         if not skip_baseline_bootstrap:
             print("[benchmark] Bootstrapping clean main baseline...", flush=True)
-            _reset_target_state(cp_url, tgt_url, api_key=api_key, timeout=30.0)
+            _reset_target_state(
+                cp_url,
+                tgt_url,
+                api_key=api_key,
+                timeout=30.0,
+                allow_target_reset_data=allow_target_reset_data,
+            )
             baseline_run = _request_json(
                 f"{cp_url}/api/v1/runs/trigger",
                 method="POST",
@@ -131,7 +158,13 @@ def run_benchmark(
 
         for spec in scenarios:
             for iteration in range(1, iterations + 1):
-                _reset_target_state(cp_url, tgt_url, api_key=api_key, timeout=30.0)
+                _reset_target_state(
+                    cp_url,
+                    tgt_url,
+                    api_key=api_key,
+                    timeout=30.0,
+                    allow_target_reset_data=allow_target_reset_data,
+                )
                 if spec.chaos_flags:
                     _request_json(
                         f"{cp_url}/api/v1/chaos/flags",
@@ -158,7 +191,12 @@ def run_benchmark(
                     flush=True,
                 )
     finally:
-        _best_effort_reset(cp_url, tgt_url, api_key=api_key)
+        _best_effort_reset(
+            cp_url,
+            tgt_url,
+            api_key=api_key,
+            allow_target_reset_data=allow_target_reset_data,
+        )
 
     summary = aggregate_results(trials)
     metadata = {
@@ -174,6 +212,10 @@ def run_benchmark(
     return summary.to_dict(), md_text, json_text, len(summary.trials) > 0
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run GhostUser chaos fault-detection benchmarks")
     parser.add_argument("--control-plane", default=os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:8080"))
@@ -182,6 +224,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenarios", default="", help="Optional comma-separated list of scenario names")
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--skip-baseline-bootstrap", action="store_true")
+    parser.add_argument(
+        "--allow-target-reset-data",
+        action="store_true",
+        default=_env_flag("ALLOW_TARGET_RESET_DATA"),
+        help="Opt in to calling POST <target>/api/reset-data between benchmark scenarios (for demo-target fixtures)",
+    )
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--out-json", default="")
     parser.add_argument("--out-md", default="")
@@ -205,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_baseline_bootstrap=args.skip_baseline_bootstrap,
         timeout=args.timeout,
         api_key=api_key,
+        allow_target_reset_data=args.allow_target_reset_data,
     )
 
     if args.out_md:

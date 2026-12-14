@@ -27,10 +27,10 @@ flowchart LR
 
 ### Services & Default Endpoints
 
-All Compose host bindings default to `127.0.0.1` via `GHOSTUSER_BIND_ADDR` ([`.env.example`](.env.example)).
+All Compose host bindings default to `127.0.0.1` via `GHOSTUSER_BIND_ADDR` ([`.env.example`](.env.example)), and `ALLOW_TARGET_RESET_DATA` defaults to `false`. Include [`docker-compose.demo.yml`](docker-compose.demo.yml) (`make up-demo`) when running against the NorthStar Ledger demo fixture so pre-probe `POST /api/reset-data` resets remain opt-in:
 
 ```bash
-docker compose up --build -d
+docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build -d
 ```
 
 | Service | Port / URL | Role / Default Credentials |
@@ -162,7 +162,7 @@ Circuit breaker REST endpoints exposed under `/api/v1/remediations/circuit-break
 ## Configuration & Portability
 
 - **Application profile:** Supply a custom `TargetProfile` JSON file via `GHOSTUSER_TARGET_PROFILE` to adapt routes, selectors, login credentials, IDOR probe IDs, currency, and timezone without editing engine code. See [`target-profile.example.json`](target-profile.example.json).
-- **Environment & hardening:** Reference [`.env.example`](.env.example). Before any non-local deployment, override default secrets (`POSTGRES_PASSWORD`, `WEBHOOK_SECRET`, `GRAFANA_ADMIN_PASSWORD`), set `CONTROL_PLANE_API_KEY` (enforced via `X-API-Key` or `Authorization: Bearer` on `/api/v1/*`), and configure `GHOSTUSER_BIND_ADDR` intentionally.
+- **Environment & hardening:** Reference [`.env.example`](.env.example). Before any non-local deployment, override default secrets (`POSTGRES_PASSWORD`, `WEBHOOK_SECRET`, `GRAFANA_ADMIN_PASSWORD`), set `CONTROL_PLANE_API_KEY` (enforced via `X-API-Key` or `Authorization: Bearer` on `/api/v1/*` and mutating `/partials/*` routes), keep `ALLOW_TARGET_RESET_DATA=false` (set to `true` only via [`docker-compose.demo.yml`](docker-compose.demo.yml) for demo fixtures), and configure `GHOSTUSER_BIND_ADDR` intentionally.
 
 ## Repository Layout & Local Verification
 

@@ -255,7 +255,8 @@ def test_aggregate_results_and_reporting() -> None:
     assert parsed_json["metadata"]["commit"] == "abc1234"
 
 
-def test_runner_end_to_end_with_mock_stack_and_cleanup_reset(tmp_path: Path) -> None:
+def test_runner_end_to_end_with_mock_stack_and_cleanup_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ALLOW_TARGET_RESET_DATA", raising=False)
     state: dict[str, Any] = {
         "flags": dict.fromkeys(KNOWN_CHAOS_FLAGS, False),
         "promoted_run_id": "",
@@ -362,6 +363,7 @@ def test_runner_end_to_end_with_mock_stack_and_cleanup_reset(tmp_path: Path) -> 
             ]
         )
         assert rc == 0
+        assert state["target_reset_calls"] == 0
         assert state["promoted_run_id"] == "run-clean-1"
         assert all(not v for v in state["flags"].values())
         assert state["reset_calls"] >= 4
@@ -369,6 +371,23 @@ def test_runner_end_to_end_with_mock_stack_and_cleanup_reset(tmp_path: Path) -> 
         assert report["summary"]["detection_recall"] == 1.0
         assert report["summary"]["false_positive_rate"] == 0.0
         assert "GhostUser Fault-Detection Benchmark Report" in out_md.read_text(encoding="utf-8")
+
+        # Explicit --allow-target-reset-data opts into calling POST /api/reset-data
+        rc_reset = runner_main(
+            [
+                "--control-plane",
+                base_url,
+                "--target",
+                base_url,
+                "--scenarios",
+                "healthy,idempotency",
+                "--iterations",
+                "1",
+                "--allow-target-reset-data",
+            ]
+        )
+        assert rc_reset == 0
+        assert state["target_reset_calls"] >= 4
 
         # Verify chaos reset still executes in finally when a run fails mid-benchmark
         state["fail_next_run"] = True
