@@ -174,3 +174,61 @@ func TestMemoryStoreCircuitBreakerRoundTrip(t *testing.T) {
 		t.Fatalf("stored breaker mutated through returned copy: %+v", gotAgain)
 	}
 }
+
+func TestMemoryStoreReapStaleRuns(t *testing.T) {
+	st := NewMemoryStore()
+	defer st.Close()
+	ctx := context.Background()
+
+	completedAt := time.Date(2026, 12, 14, 5, 0, 0, 0, time.UTC)
+	if err := st.SaveRun(ctx, models.RunRecord{
+		ID:          "run-passed",
+		Status:      "passed",
+		GatePassed:  true,
+		CompletedAt: &completedAt,
+		CreatedAt:   completedAt.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveRun(ctx, models.RunRecord{
+		ID:         "run-stale-1",
+		Status:     "running",
+		GatePassed: false,
+		GateReport: models.GateReport{Passed: true},
+		CreatedAt:  completedAt.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reaped, err := st.ReapStaleRuns(ctx, "interrupted by control-plane restart")
+	if err != nil {
+		t.Fatalf("ReapStaleRuns failed: %v", err)
+	}
+	if reaped != 1 {
+		t.Fatalf("expected 1 reaped run, got %d", reaped)
+	}
+
+	stale, err := st.GetRun(ctx, "run-stale-1")
+	if err != nil {
+		t.Fatalf("GetRun stale: %v", err)
+	}
+	if stale.Status != "failed" || stale.GatePassed || stale.GateReport.Passed || stale.CompletedAt == nil {
+		t.Fatalf("expected stale run marked failed with CompletedAt, got %+v", stale)
+	}
+	if len(stale.GateReport.Reasons) == 0 || stale.GateReport.Reasons[0] != "interrupted by control-plane restart" {
+		t.Fatalf("expected reap reason in GateReport, got %+v", stale.GateReport.Reasons)
+	}
+
+	passed, err := st.GetRun(ctx, "run-passed")
+	if err != nil {
+		t.Fatalf("GetRun passed: %v", err)
+	}
+	if passed.Status != "passed" || !passed.GatePassed || passed.CompletedAt == nil || !passed.CompletedAt.Equal(completedAt) {
+		t.Fatalf("expected passed run untouched, got %+v", passed)
+	}
+
+	again, err := st.ReapStaleRuns(ctx, "interrupted by control-plane restart")
+	if err != nil || again != 0 {
+		t.Fatalf("expected 0 reaped on second call, got count=%d err=%v", again, err)
+	}
+}

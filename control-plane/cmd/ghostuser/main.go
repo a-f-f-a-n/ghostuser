@@ -106,6 +106,12 @@ func runServe() {
 	}
 	defer store.Close()
 
+	if reaped, err := store.ReapStaleRuns(ctx, "interrupted by control-plane restart"); err != nil {
+		log.Printf("warning: failed to reap stale running runs on startup: %v", err)
+	} else if reaped > 0 {
+		log.Printf("reaped %d stale running run(s) left over from prior shutdown", reaped)
+	}
+
 	_ = os.MkdirAll(cfg.ArtifactsDir, 0o755)
 	metrics := telemetry.NewMetrics()
 	broker := sse.NewBroker()

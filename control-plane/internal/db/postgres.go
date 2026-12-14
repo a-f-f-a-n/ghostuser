@@ -141,6 +141,76 @@ func (p *PostgresStore) CountRuns(ctx context.Context) (int, error) {
 	return count, err
 }
 
+func (p *PostgresStore) ReapStaleRuns(ctx context.Context, reason string) (int, error) {
+	if reason == "" {
+		reason = "interrupted by control-plane restart"
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `SELECT id, payload FROM runs WHERE status = 'running' FOR UPDATE`)
+	if err != nil {
+		return 0, err
+	}
+	type staleRow struct {
+		id  string
+		raw []byte
+	}
+	var stale []staleRow
+	for rows.Next() {
+		var r staleRow
+		if err := rows.Scan(&r.id, &r.raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		stale = append(stale, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(stale) == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	for _, item := range stale {
+		var rec models.RunRecord
+		if uErr := json.Unmarshal(item.raw, &rec); uErr != nil {
+			rec = models.RunRecord{ID: item.id}
+		}
+		rec.Status = "failed"
+		rec.GatePassed = false
+		rec.CompletedAt = &now
+		rec.GateReport.Passed = false
+		rec.GateReport.Reasons = append(rec.GateReport.Reasons, reason)
+		payload, mErr := json.Marshal(rec)
+		if mErr != nil {
+			return 0, mErr
+		}
+		if _, err := tx.Exec(
+			ctx,
+			`UPDATE runs SET status = 'failed', gate_passed = FALSE, completed_at = $2, payload = $3 WHERE id = $1`,
+			item.id, now, payload,
+		); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(stale), nil
+}
+
 func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding) (models.DefectFinding, error) {
 	now := time.Now().UTC()
 	inc := d.Occurrences
