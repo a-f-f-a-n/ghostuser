@@ -49,6 +49,13 @@ export function buildExpectedDefects(defects: DefectFinding[]): ExpectedDefectSu
   }));
 }
 
+const SYNTHETIC_NETWORK_CONSOLE_ERR_RE =
+  /Failed to load resource:\s*net::ERR_(CONNECTION_RESET|INTERNET_DISCONNECTED|FAILED)\b/;
+
+export function isSyntheticNetworkConsoleError(text: string): boolean {
+  return SYNTHETIC_NETWORK_CONSOLE_ERR_RE.test(text);
+}
+
 export interface PersonaContextBundle {
   runId: string;
   persona: PersonaName;
@@ -90,6 +97,8 @@ export interface PersonaContextBundle {
   };
   artifacts: Awaited<ReturnType<typeof preparePersonaArtifacts>>;
   startMs: number;
+  recordSyntheticNetworkDrop: () => void;
+  setSyntheticOffline: (active: boolean) => void;
 }
 
 export async function createPersonaContext(opts: {
@@ -160,13 +169,25 @@ export async function createPersonaContext(opts: {
   const requestTimings: RequestTimingEntry[] = [];
   const responseStatusByReq = new WeakMap<Request, number>();
   let reqSeq = 0;
+  let expectedAbortConsoleErrors = 0;
+  let syntheticOfflineActive = false;
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
+      const text = msg.text();
+      if (isSyntheticNetworkConsoleError(text)) {
+        if (expectedAbortConsoleErrors > 0) {
+          expectedAbortConsoleErrors -= 1;
+          return;
+        }
+        if (syntheticOfflineActive) {
+          return;
+        }
+      }
       consoleRecords.push({
         ts: new Date().toISOString(),
         type: 'console.error',
-        text: msg.text(),
+        text,
       });
     }
   });
@@ -270,6 +291,12 @@ export async function createPersonaContext(opts: {
     },
     artifacts,
     startMs,
+    recordSyntheticNetworkDrop: () => {
+      expectedAbortConsoleErrors += 1;
+    },
+    setSyntheticOffline: (active: boolean) => {
+      syntheticOfflineActive = active;
+    },
   };
 }
 

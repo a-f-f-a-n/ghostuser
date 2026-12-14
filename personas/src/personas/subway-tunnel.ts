@@ -82,6 +82,7 @@ export async function runSubwayTunnelPersona(opts: {
       },
       () => {
         droppedCount += 1;
+        bundle.recordSyntheticNetworkDrop();
       },
     );
 
@@ -148,9 +149,14 @@ export async function runSubwayTunnelPersona(opts: {
     const statusText = (await page.locator(statusSel).textContent()) ?? '';
 
     // Emulate mid-flight offline/online drop & recovery + Back/Refresh resilience check
-    await context.setOffline(true);
-    await page.waitForTimeout(180);
-    await context.setOffline(false);
+    bundle.setSyntheticOffline(true);
+    try {
+      await context.setOffline(true);
+      await page.waitForTimeout(180);
+    } finally {
+      await context.setOffline(false).catch(() => {});
+      bundle.setSyntheticOffline(false);
+    }
 
     await page.goto(`${targetUrl}${profile.routes.dashboard}`, { waitUntil: 'domcontentloaded' });
     await page.goBack({ waitUntil: 'domcontentloaded' });

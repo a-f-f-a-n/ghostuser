@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { preparePersonaArtifacts, screenshotPathForIndex } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
-import { buildExpectedDefects, canonicalSha256 } from '../src/personas/shared';
+import { buildExpectedDefects, canonicalSha256, isSyntheticNetworkConsoleError } from '../src/personas/shared';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
@@ -189,5 +189,14 @@ describe('GhostUser Personas Engine Unit Tests', () => {
         stack_trace: 'Double charge trace',
       },
     ]);
+  });
+
+  it('distinguishes synthetic network abort console errors from real asset and JS errors', () => {
+    expect(isSyntheticNetworkConsoleError('Failed to load resource: net::ERR_CONNECTION_RESET')).toBe(true);
+    expect(isSyntheticNetworkConsoleError('Failed to load resource: net::ERR_INTERNET_DISCONNECTED')).toBe(true);
+    expect(isSyntheticNetworkConsoleError('Failed to load resource: net::ERR_FAILED')).toBe(true);
+    expect(isSyntheticNetworkConsoleError('Failed to load resource: the server responded with a status of 404 (Not Found)')).toBe(false);
+    expect(isSyntheticNetworkConsoleError('Failed to load resource: the server responded with a status of 500 (Internal Server Error)')).toBe(false);
+    expect(isSyntheticNetworkConsoleError('TypeError: Cannot read properties of undefined')).toBe(false);
   });
 });
