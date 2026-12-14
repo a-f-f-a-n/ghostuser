@@ -57,6 +57,35 @@ export function isSyntheticNetworkConsoleError(text: string): boolean {
   return SYNTHETIC_NETWORK_CONSOLE_ERR_RE.test(text);
 }
 
+export function shouldAttachTraceparent(requestUrl: string, targetUrl: string): boolean {
+  try {
+    const req = new URL(requestUrl);
+    const target = new URL(targetUrl);
+    if (req.protocol !== 'http:' && req.protocol !== 'https:') {
+      return false;
+    }
+    return req.origin !== 'null' && req.origin === target.origin;
+  } catch {
+    return false;
+  }
+}
+
+export async function attachTargetOriginTraceparent(
+  context: BrowserContext,
+  targetUrl: string,
+  traceparent: string,
+): Promise<void> {
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    if (!shouldAttachTraceparent(req.url(), targetUrl)) {
+      await route.fallback().catch(() => {});
+      return;
+    }
+    const headers = { ...req.headers(), traceparent };
+    await route.fallback({ headers }).catch(() => {});
+  });
+}
+
 export interface PersonaContextBundle {
   runId: string;
   persona: PersonaName;
@@ -149,13 +178,11 @@ export async function createPersonaContext(opts: {
     hasTouch,
     timezoneId,
     recordHar: { path: artifacts.harAbs, mode: 'minimal' },
-    extraHTTPHeaders: {
-      traceparent: traceCtx.traceparent,
-    },
   });
 
   let page: Page;
   try {
+    await attachTargetOriginTraceparent(context, opts.targetUrl, traceCtx.traceparent);
     await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
     await context.addInitScript(WEB_VITALS_INIT_SCRIPT);
     page = await context.newPage();

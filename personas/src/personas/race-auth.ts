@@ -2,7 +2,12 @@ import type { Browser, BrowserContext } from 'playwright';
 import { captureAnnotatedScreenshot, screenshotPathForIndex } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
 import type { PersonaRunResult, ReplayManifest } from '../types';
-import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
+import {
+  attachTargetOriginTraceparent,
+  createPersonaContext,
+  finalizePersonaContext,
+  loginAsAlice,
+} from './shared';
 
 export async function runRaceAuthPersona(opts: {
   browser: Browser;
@@ -31,9 +36,8 @@ export async function runRaceAuthPersona(opts: {
 
   try {
     // Create a second isolated browser context inside try so bundle.context never leaks on failure
-    ctx2 = await opts.browser.newContext({
-      extraHTTPHeaders: { traceparent: traceCtx.traceparent },
-    });
+    ctx2 = await opts.browser.newContext();
+    await attachTargetOriginTraceparent(ctx2, targetUrl, traceCtx.traceparent);
 
     const auth1 = await loginAsAlice(bundle);
     const page2 = await ctx2.newPage();

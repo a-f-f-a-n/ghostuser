@@ -4,7 +4,12 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { preparePersonaArtifacts, screenshotPathForIndex } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
-import { buildExpectedDefects, canonicalSha256, isSyntheticNetworkConsoleError } from '../src/personas/shared';
+import {
+  buildExpectedDefects,
+  canonicalSha256,
+  isSyntheticNetworkConsoleError,
+  shouldAttachTraceparent,
+} from '../src/personas/shared';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
@@ -200,5 +205,14 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(isSyntheticNetworkConsoleError('Failed to load resource: the server responded with a status of 404 (Not Found)')).toBe(false);
     expect(isSyntheticNetworkConsoleError('Failed to load resource: the server responded with a status of 500 (Internal Server Error)')).toBe(false);
     expect(isSyntheticNetworkConsoleError('TypeError: Cannot read properties of undefined')).toBe(false);
+  });
+
+  it('scopes traceparent header injection strictly to target origin', () => {
+    expect(shouldAttachTraceparent('http://127.0.0.1:3000/api/orders', 'http://127.0.0.1:3000')).toBe(true);
+    expect(shouldAttachTraceparent('https://app.example.com/login', 'https://app.example.com:443')).toBe(true);
+    expect(shouldAttachTraceparent('http://127.0.0.1:3001/api/orders', 'http://127.0.0.1:3000')).toBe(false);
+    expect(shouldAttachTraceparent('https://cdn.thirdparty.test/lib.js', 'http://127.0.0.1:3000')).toBe(false);
+    expect(shouldAttachTraceparent('data:text/plain,hello', 'http://127.0.0.1:3000')).toBe(false);
+    expect(shouldAttachTraceparent('not-a-url', 'http://127.0.0.1:3000')).toBe(false);
   });
 });

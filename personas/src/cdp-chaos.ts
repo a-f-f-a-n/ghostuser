@@ -79,7 +79,7 @@ export async function attachPacketLossRoute(
 
   const handler = async (route: Route) => {
     if (!active) {
-      await route.continue().catch(() => {});
+      await route.fallback().catch(() => {});
       return;
     }
     const req = route.request();
@@ -121,7 +121,7 @@ export async function attachPacketLossRoute(
         });
       }
       if (!active) {
-        await route.continue().catch(() => {});
+        await route.fallback().catch(() => {});
         return;
       }
       if (decision.drop) {
@@ -130,7 +130,7 @@ export async function attachPacketLossRoute(
         return;
       }
     }
-    await route.continue().catch(() => {});
+    await route.fallback().catch(() => {});
   };
 
   await page.route(routePattern, handler);
