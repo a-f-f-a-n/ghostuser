@@ -30,13 +30,34 @@ def _validate_target_url(raw: str) -> str:
     return clean
 
 
+def _resolve_seed(raw_seed: Any) -> int | None:
+    if raw_seed is None:
+        env_seed = os.environ.get("GHOSTUSER_SEED", "").strip()
+        if not env_seed:
+            return None
+        try:
+            parsed = int(env_seed)
+        except ValueError as exc:
+            raise ValueError(f"Invalid GHOSTUSER_SEED value: {env_seed!r}") from exc
+        if parsed < 0:
+            raise ValueError("GHOSTUSER_SEED must be non-negative")
+        return parsed
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+        raise ValueError("seed must be an integer")
+    if raw_seed < 0:
+        raise ValueError("seed must be non-negative")
+    return raw_seed
+
+
 async def execute_api_suite(
     target_url: str,
     run_id: str,
     traceparent: str | None = None,
+    seed: int | None = None,
 ) -> ApiSuiteResponse:
     t0 = time.monotonic()
     clean_url = _validate_target_url(target_url)
+    resolved_seed = _resolve_seed(seed)
     trace_ctx = parse_or_create_trace_context(traceparent)
     prof = load_target_profile()
 
@@ -49,7 +70,7 @@ async def execute_api_suite(
 
         try:
             s_steps, s_defects, drift_count = await run_schema_and_stateful_checks(
-                client, clean_url, token, trace_ctx, profile=prof
+                client, clean_url, token, trace_ctx, profile=prof, seed=resolved_seed
             )
             all_steps.extend(s_steps)
             all_defects.extend(s_defects)
@@ -193,12 +214,13 @@ def _serve(port: int) -> None:
                 if raw_tp is not None and not isinstance(raw_tp, str):
                     raise ValueError("traceparent must be a string")
                 tp = raw_tp or self.headers.get("traceparent")
+                seed = _resolve_seed(body.get("seed"))
             except Exception as exc:
                 self._send_json(400, {"error": "bad_request", "message": str(exc)})
                 return
             try:
                 with run_lock:
-                    result = asyncio.run(execute_api_suite(target_url, run_id, tp))
+                    result = asyncio.run(execute_api_suite(target_url, run_id, tp, seed=seed))
                 self._send_json(200, result.model_dump())
             except Exception as exc:
                 self._send_json(500, {"error": "api_suite_error", "message": str(exc)})
@@ -226,6 +248,7 @@ def main() -> None:
     run_p.add_argument("--target", default=os.environ.get("TARGET_URL", "http://localhost:3000"))
     run_p.add_argument("--run-id", default=f"api-cli-{int(time.time())}")
     run_p.add_argument("--traceparent", default=None)
+    run_p.add_argument("--seed", type=int, default=None, help="Optional deterministic seed for Schemathesis fuzzing")
     run_p.add_argument("--report", default="api-report.json")
     run_p.add_argument("--fail-on-error", action="store_true")
 
@@ -234,7 +257,7 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "run":
-        result = asyncio.run(execute_api_suite(args.target, args.run_id, args.traceparent))
+        result = asyncio.run(execute_api_suite(args.target, args.run_id, args.traceparent, seed=args.seed))
         out_path = Path(args.report)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")

@@ -100,3 +100,31 @@ def test_load_target_profile_overrides_and_validation(tmp_path) -> None:
     cfg_file.write_text('{"testData": {"transferAmountCents": 0}}', encoding="utf-8")
     with pytest.raises(ValueError, match="transferAmountCents"):
         load_target_profile(str(cfg_file))
+
+
+def test_schemathesis_seed_config_and_resolution(monkeypatch) -> None:
+    import pytest
+
+    from ghostuser_api.cli import _resolve_seed
+    from ghostuser_api.schema_fuzzer import _build_schemathesis_config
+
+    cfg_seeded = _build_schemathesis_config("tok", "00-" + "a" * 32 + "-" + "b" * 16 + "-01", seed=20261208)
+    assert cfg_seeded.seed == 20261208
+
+    cfg_default = _build_schemathesis_config("tok", "00-" + "a" * 32 + "-" + "b" * 16 + "-01")
+    assert cfg_default.seed is not None and cfg_default.seed != 20261208
+
+    monkeypatch.setenv("GHOSTUSER_SEED", "4242")
+    assert _resolve_seed(None) == 4242
+    assert _resolve_seed(77) == 77
+
+    monkeypatch.setenv("GHOSTUSER_SEED", "not-an-int")
+    with pytest.raises(ValueError, match="Invalid GHOSTUSER_SEED"):
+        _resolve_seed(None)
+
+    monkeypatch.delenv("GHOSTUSER_SEED", raising=False)
+    with pytest.raises(ValueError, match="non-negative"):
+        _resolve_seed(-1)
+    with pytest.raises(ValueError, match="integer"):
+        _resolve_seed(True)
+

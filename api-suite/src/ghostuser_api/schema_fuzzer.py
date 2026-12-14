@@ -32,33 +32,49 @@ async def login_as_alice(
     return str(resp.json()["token"])
 
 
+def _build_schemathesis_config(
+    token: str,
+    traceparent: str,
+    max_examples: int = 5,
+    seed: int | None = None,
+) -> Any:
+    cfg_dict: dict[str, Any] = {
+        "max-time": 5,
+        "headers": {
+            "Authorization": f"Bearer {token}",
+            "traceparent": traceparent,
+        },
+        "generation": {
+            "max-examples": max_examples,
+            "mode": "positive",
+            "no-shrink": True,
+        },
+        "phases": {
+            "examples": {"enabled": False},
+            "coverage": {"enabled": False},
+            "fuzzing": {"enabled": True},
+            "stateful": {"enabled": True, "max-steps": 3, "generation": {"max-examples": 8}},
+        },
+    }
+    if seed is not None:
+        cfg_dict["seed"] = seed
+    return schemathesis.Config.from_dict(cfg_dict)
+
+
 def _run_schemathesis_sync(
     target_url: str,
     token: str,
     trace_ctx: TraceContext,
     max_examples: int = 5,
     profile: TargetProfile | None = None,
+    seed: int | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     prof = profile or load_target_profile()
-    cfg = schemathesis.Config.from_dict(
-        {
-            "max-time": 5,
-            "headers": {
-                "Authorization": f"Bearer {token}",
-                "traceparent": trace_ctx.traceparent,
-            },
-            "generation": {
-                "max-examples": max_examples,
-                "mode": "positive",
-                "no-shrink": True,
-            },
-            "phases": {
-                "examples": {"enabled": False},
-                "coverage": {"enabled": False},
-                "fuzzing": {"enabled": True},
-                "stateful": {"enabled": True, "max-steps": 3, "generation": {"max-examples": 8}},
-            },
-        }
+    cfg = _build_schemathesis_config(
+        token=token,
+        traceparent=trace_ctx.traceparent,
+        max_examples=max_examples,
+        seed=seed,
     )
     schema = schemathesis.openapi.from_url(
         f"{target_url}{prof.routes.openapi}",
@@ -187,6 +203,7 @@ async def run_schema_and_stateful_checks(
     token: str,
     trace_ctx: TraceContext,
     profile: TargetProfile | None = None,
+    seed: int | None = None,
 ) -> tuple[list[StepResult], list[DefectFinding], int]:
     prof = profile or load_target_profile()
     steps: list[StepResult] = []
@@ -423,7 +440,7 @@ async def run_schema_and_stateful_checks(
     # 2. Run Schemathesis property-based & OpenAPI-link stateful fuzzer off the event loop
     t1 = time.monotonic()
     cases_executed, fuzz_failures = await asyncio.to_thread(
-        _run_schemathesis_sync, target_url, token, trace_ctx, 5, prof
+        _run_schemathesis_sync, target_url, token, trace_ctx, 5, prof, seed
     )
     for f in fuzz_failures:
         is_schema = "schema" in f["check_name"] or "response_schema" in f["title"].lower()

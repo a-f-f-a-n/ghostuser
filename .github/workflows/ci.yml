@@ -140,6 +140,7 @@ jobs:
             --target http://127.0.0.1:3000 \
             --run-id "ci-${GITHUB_RUN_ID:-local}" \
             --personas all \
+            --seed 20261208 \
             --artifacts-dir ./ghostuser-artifacts \
             --out ./ghostuser-artifacts/personas-report.json
           PERSONAS_EXIT=$?
@@ -147,6 +148,7 @@ jobs:
           uv run --project api-suite ghostuser-api run \
             --target http://127.0.0.1:3000 \
             --run-id "ci-${GITHUB_RUN_ID:-local}" \
+            --seed 20261208 \
             --report ./ghostuser-artifacts/api-report.json
           API_EXIT=$?
 
