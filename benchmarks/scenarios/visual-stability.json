@@ -1,0 +1,13 @@
+{
+  "name": "visual-stability",
+  "description": "Cumulative Layout Shift spike, broken images, horizontal overflow, and console errors",
+  "chaos_flags": {
+    "layout_shift_and_broken_assets": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["visual_stability"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

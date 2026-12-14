@@ -40,9 +40,10 @@ flowchart LR
 | [`personas/`](personas/) | TypeScript + Playwright `1.65.2` + `@axe-core/playwright` | 5 autonomous behavioral chaos personas capturing `.zip` traces, `.har` logs, console JSON, and annotated screenshots |
 | [`api-suite/`](api-suite/) | Python 3.13 + `uv` + `schemathesis` 4.x + `httpx` | Stateful OpenAPI property-based fuzzing + `401/403/429` security + parallel `Idempotency-Key` & race checks |
 | [`java-contract-tests/`](java-contract-tests/) | Java 21 + Maven + JUnit 5 | Strict OpenAPI type/enum, W3C `traceparent`, IDOR, optimistic lock (`409`), and idempotency contract verification |
-| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`) with SHA-256 fingerprinting, baseline diffing, and live triage UI |
+| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`) with SHA-256 fingerprinting, fail-closed property-tested gate validation, and live triage UI |
 | [`canary/`](canary/) | Go `ghostuser canary` | Scheduled synthetic SRE canary daemon triggering 60s probes and HMAC-SHA256 webhook alerts |
-| [`runbooks/`](runbooks/) | Bash + Python | Diagnostics capture, HMAC-SHA256 signed webhook alerts, container restart/rollback, and recovery verification |
+| [`runbooks/`](runbooks/) | Bash + Python | Diagnostics capture, HMAC-SHA256 signed alerts, stateful remediation circuit breaker, container restart/rollback, and recovery verification |
+| [`benchmarks/`](benchmarks/) | Python 3.12 | Automated chaos fault-detection benchmark suite measuring recall, precision, FPR/FNR, and MTTD across clean and faulted runs |
 | [`observability/`](observability/) | OpenTelemetry Collector + Jaeger + Prometheus + Grafana | Pre-wired distributed tracing, alert rules, and auto-provisioned `GhostUser Synthetic SRE` dashboard |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | GitHub Actions | Multi-language CI + PR preview gate posting deduplicated Markdown triage comments |
 
@@ -82,12 +83,37 @@ Once healthy (`docker compose ps`), open:
 ## PR Regression Gate Rules (`ghostuser gate`)
 
 A PR run is compared against the golden `main` baseline and **blocked (`exit 1`)** if any of the following occur:
+- Missing/empty execution results (`nil` run or zero persona & API results) or non-finite/negative measurements (`NaN`, `±Inf`, negative durations/vitals/console counts).
 - Any new functional, security, idempotency, concurrency, or reliability defect fingerprint not present in baseline, or any failed persona/API step even without attached defects.
 - Any OpenAPI `schema_drift` violation (`ghostuser_api_schema_drift_total > 0`).
 - Any new `critical` or `high` accessibility violation.
 - `> 25%` **and** `> 200ms` p95 step latency regression compared to `main` baseline.
 - `> 25%` Core Web Vitals regression or threshold breach (`CLS > 0.10`, zero-baseline `CLS > 0.05`, `LCP > 2500ms`, or `INP > 200ms`).
 - Any browser console errors regression (`console_errors > 0` when baseline is 0 or increased over baseline).
+
+Gate monotonicity, order invariance, determinism, invalid-metric rejection, and defect deduplication are property-tested in [`control-plane/internal/triage/property_test.go`](control-plane/internal/triage/property_test.go).
+
+---
+
+## Deterministic Failure Replay & Verification (`ghostuser replay`)
+
+Persona failures automatically record a `v2.0` replay manifest (`<artifacts>/<run_id>/<persona>_replay.json`) capturing the PRNG seed, CDP fault schedule, browser actions, `initial_state_hash`, `config_hash`, and `expected_defects`. Verify multi-iteration reproduction fidelity via:
+
+```bash
+ghostuser replay --run-id <run-id> --persona subway-tunnel --verify --iterations 5 --min-success-rate 1.0
+```
+
+Outputs `exact_fingerprint_rate`, `behavioral_match_rate`, `action_sequence_rate`, `environment_match_rate`, and `replay_success_rate`, exiting non-zero if verification falls below `--min-success-rate`.
+
+---
+
+## Fault-Detection Benchmarks (`benchmarks/`)
+
+[`benchmarks/runner.py`](benchmarks/runner.py) activates each defect scenario in `benchmarks/scenarios/` against the live stack (bootstrapping a clean `main` baseline first), runs the full GhostUser suite, and measures detection recall, precision, false-positive rate, false-negative rate, and mean time to detect:
+
+```bash
+make benchmark
+```
 
 ---
 
@@ -101,10 +127,11 @@ When consecutive canary failures cross `CANARY_FAILURE_THRESHOLD` (`3` by defaul
 
 What the runbook automates:
 1. Queries `GET /api/v1/canary/status` to confirm `consecutive_failures >= FAILURE_THRESHOLD`.
-2. Runs [`runbooks/capture_diagnostics.sh`](runbooks/capture_diagnostics.sh) to snapshot target `/api/health`, `/api/chaos/flags`, recent defects/traces, `docker logs`, and `docker stats`.
-3. Sends an **HMAC-SHA256 signed** (`X-GhostUser-Signature: sha256=<hex>`) incident alert via [`runbooks/webhook_alert.py`](runbooks/webhook_alert.py).
-4. Restarts the target container (`docker restart`) or rolls back to `ROLLBACK_IMAGE` if specified (supports `--reset-demo-chaos` for live demo verification).
-5. Runs [`runbooks/verify_recovery.py`](runbooks/verify_recovery.py) to trigger a fresh canary probe and verify healthy recovery, records the event via `POST /api/v1/remediations`, and sends a signed recovery (or escalation) alert.
+2. Checks [`runbooks/circuit_breaker.py`](runbooks/circuit_breaker.py) (`closed` -> `open` -> `half_open` with sliding failure window and cooldown); if open, emits `sre_remediation_circuit_open`, logs `outcome="circuit_open"`, and exits `3` to prevent restart loops (override intentionally with `--force`).
+3. Runs [`runbooks/capture_diagnostics.sh`](runbooks/capture_diagnostics.sh) to snapshot target `/api/health`, `/api/chaos/flags`, recent defects/traces, `docker logs`, and `docker stats`.
+4. Sends an **HMAC-SHA256 signed** (`X-GhostUser-Signature: sha256=<hex>`) incident alert via [`runbooks/webhook_alert.py`](runbooks/webhook_alert.py).
+5. Restarts the target container (`docker restart`) or rolls back to `ROLLBACK_IMAGE` if specified (supports `--reset-demo-chaos` for live demo verification).
+6. Runs [`runbooks/verify_recovery.py`](runbooks/verify_recovery.py) to trigger a fresh canary probe and verify healthy recovery, updates the circuit breaker outcome (`success`/`failure`), records the event via `POST /api/v1/remediations`, and sends a signed recovery (or escalation) alert.
 
 ---
 
@@ -114,12 +141,13 @@ What the runbook automates:
 make test
 ```
 
-Runs all unit & contract test suites:
+Runs all unit, property, lint & contract test suites:
 - `demo-target`: `npm run typecheck && npm test`
 - `personas`: `npm run typecheck && npm test`
 - `api-suite`: `uv run --extra dev ruff check . && uv run --extra dev pytest -v`
 - `java-contract-tests`: `mvn -f java-contract-tests/pom.xml -B test` (also accepts `GHOSTUSER_TARGET_URL=http://localhost:3000`)
 - `runbooks`: `bash -n runbooks/*.sh && uv run --project api-suite --extra dev pytest -v runbooks/tests`
+- `benchmarks`: `uv run --project api-suite --extra dev ruff check benchmarks/ runbooks/ && uv run --project api-suite --extra dev pytest -v benchmarks/tests`
 - `control-plane`: `npm run css && templ generate && go vet ./... && go test -race ./...`
 
 ---

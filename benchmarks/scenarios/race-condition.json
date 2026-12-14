@@ -1,0 +1,13 @@
+{
+  "name": "race-condition",
+  "description": "Concurrent transfer lost-update and optimistic-lock version bypass",
+  "chaos_flags": {
+    "race_condition": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["concurrency"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

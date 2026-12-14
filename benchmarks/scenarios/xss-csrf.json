@@ -1,0 +1,13 @@
+{
+  "name": "xss-csrf",
+  "description": "Reflected XSS output and bypassed CSRF protection in form/search handlers",
+  "chaos_flags": {
+    "xss_and_csrf_bypass": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["security"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "intermittent-500",
+  "description": "Transient HTTP 500 responses on API endpoints triggering reliability failure",
+  "chaos_flags": {
+    "intermittent_500": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["reliability"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

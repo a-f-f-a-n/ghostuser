@@ -1,0 +1,13 @@
+{
+  "name": "schema-drift",
+  "description": "API payload mutates field types and adds undocumented fields violating OpenAPI schema",
+  "chaos_flags": {
+    "schema_drift": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["schema_drift"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

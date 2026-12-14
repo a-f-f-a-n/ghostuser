@@ -1,0 +1,13 @@
+{
+  "name": "idempotency",
+  "description": "Duplicate debit when Idempotency-Key cache is disabled on transfer submission",
+  "chaos_flags": {
+    "idempotency_broken": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["idempotency"],
+    "severities": ["critical"],
+    "gate_reason_contains": []
+  }
+}

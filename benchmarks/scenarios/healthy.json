@@ -1,0 +1,11 @@
+{
+  "name": "healthy",
+  "description": "Clean baseline target with all chaos flags disabled; gate must pass with zero defects",
+  "chaos_flags": {},
+  "expected": {
+    "gate": "pass",
+    "categories": [],
+    "severities": [],
+    "gate_reason_contains": []
+  }
+}

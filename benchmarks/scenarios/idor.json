@@ -1,0 +1,13 @@
+{
+  "name": "idor",
+  "description": "Cross-tenant authorization bypass exposing another tenant's orders",
+  "chaos_flags": {
+    "idor_bypass": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["security"],
+    "severities": ["critical"],
+    "gate_reason_contains": []
+  }
+}

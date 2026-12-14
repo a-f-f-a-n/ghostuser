@@ -1,0 +1,13 @@
+{
+  "name": "accessibility",
+  "description": "WCAG violations and keyboard focus trap injected into dashboard UI",
+  "chaos_flags": {
+    "a11y_breaks": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": ["accessibility"],
+    "severities": ["critical", "high"],
+    "gate_reason_contains": []
+  }
+}

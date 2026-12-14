@@ -1,0 +1,13 @@
+{
+  "name": "slow-queries",
+  "description": "280ms per-query database slowdown tripping p95 latency regression gate against main baseline",
+  "chaos_flags": {
+    "slow_queries": true
+  },
+  "expected": {
+    "gate": "fail",
+    "categories": [],
+    "severities": [],
+    "gate_reason_contains": ["p95 latency"]
+  }
+}
