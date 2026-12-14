@@ -155,11 +155,21 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 		err error
 	}
 
+	expectedPersonas := opts.Personas
+	if len(expectedPersonas) == 0 {
+		expectedPersonas = triage.DefaultExpectedPersonas
+	}
+
 	var pResult pOut
 	if o.cfg.PersonasURL == "" {
 		pResult = pOut{err: fmt.Errorf("PERSONAS_URL not configured")}
 	} else {
 		pResult.res, pResult.err = o.callPersonasRunner(spanCtx, runID, tp, opts)
+		if pResult.err == nil {
+			if valErr := triage.ValidatePersonasReportForRun(pResult.res, runID, o.cfg.TargetURL, expectedPersonas); valErr != nil {
+				pResult.err = fmt.Errorf("invalid personas runner response: %w", valErr)
+			}
+		}
 	}
 
 	var aResult aOut
@@ -167,6 +177,11 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 		aResult = aOut{err: fmt.Errorf("API_SUITE_URL not configured")}
 	} else {
 		aResult.res, aResult.err = o.callAPIFuzzer(spanCtx, runID, tp)
+		if aResult.err == nil {
+			if valErr := triage.ValidateAPISuiteReportForRun(aResult.res, runID, o.cfg.TargetURL); valErr != nil {
+				aResult.err = fmt.Errorf("invalid api-fuzzer response: %w", valErr)
+			}
+		}
 	}
 
 	var allSteps []models.StepResult

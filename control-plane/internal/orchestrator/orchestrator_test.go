@@ -16,6 +16,7 @@ import (
 	"github.com/ghostuser/control-plane/internal/config"
 	"github.com/ghostuser/control-plane/internal/db"
 	"github.com/ghostuser/control-plane/internal/models"
+	"github.com/ghostuser/control-plane/internal/triage"
 )
 
 type failingBaselineStore struct {
@@ -88,6 +89,31 @@ func TestPruneOldArtifactsPreservesRecentAndBaselineRuns(t *testing.T) {
 	}
 }
 
+func buildMockPersonaResults(req map[string]any) []models.PersonaRunResult {
+	names := triage.DefaultExpectedPersonas
+	if rawList, ok := req["personas"].([]any); ok && len(rawList) > 0 {
+		custom := make([]string, 0, len(rawList))
+		for _, v := range rawList {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				custom = append(custom, strings.TrimSpace(s))
+			}
+		}
+		if len(custom) > 0 {
+			names = custom
+		}
+	}
+	results := make([]models.PersonaRunResult, 0, len(names))
+	for _, name := range names {
+		results = append(results, models.PersonaRunResult{
+			Persona:    name,
+			Status:     "passed",
+			DurationMs: 25,
+			Steps:      []models.StepResult{{Persona: name, StepName: "load", Status: "passed", DurationMs: 25}},
+		})
+	}
+	return results
+}
+
 func TestTriggerRunFullFlowAndRunnerErrors(t *testing.T) {
 	ctx := context.Background()
 	var resetCalls atomic.Int32
@@ -120,14 +146,7 @@ func TestTriggerRunFullFlowAndRunnerErrors(t *testing.T) {
 			Status:     "passed",
 			DurationMs: 42,
 			TraceID:    "0123456789abcdef0123456789abcdef",
-			Results: []models.PersonaRunResult{
-				{
-					Persona:    "subway-tunnel",
-					Status:     "passed",
-					DurationMs: 25,
-					Steps:      []models.StepResult{{Persona: "subway-tunnel", StepName: "transfer", Status: "passed", DurationMs: 25}},
-				},
-			},
+			Results:    buildMockPersonaResults(req),
 		})
 	}))
 	defer personasSrv.Close()
@@ -276,13 +295,7 @@ func TestTriggerRunFailsClosedOnBaselineLookupError(t *testing.T) {
 			TargetURL:  targetSrv.URL,
 			Status:     "passed",
 			DurationMs: 20,
-			Results: []models.PersonaRunResult{
-				{
-					Persona: "subway-tunnel",
-					Status:  "passed",
-					Steps:   []models.StepResult{{Persona: "subway-tunnel", StepName: "load", Status: "passed", DurationMs: 20}},
-				},
-			},
+			Results:    buildMockPersonaResults(req),
 		})
 	}))
 	defer personasSrv.Close()
@@ -385,3 +398,159 @@ func TestPromoteBaselineUsesAtomicReplace(t *testing.T) {
 		t.Fatalf("expected ReplaceBaselines error propagated, got %v", err)
 	}
 }
+
+func TestTriggerRunRejectsIncompleteAndMismatchedWorkerReports(t *testing.T) {
+	ctx := context.Background()
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	var personasBody string
+	var apiBody string
+
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		if personasBody != "" {
+			raw := strings.ReplaceAll(personasBody, "__RUN_ID__", runID)
+			_, _ = w.Write([]byte(raw))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(models.PersonasRunnerResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "passed",
+			DurationMs: 25,
+			Results:    buildMockPersonaResults(req),
+		})
+	}))
+	defer personasSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		if apiBody != "" {
+			raw := strings.ReplaceAll(apiBody, "__RUN_ID__", runID)
+			_, _ = w.Write([]byte(raw))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(models.APISuiteResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "passed",
+			DurationMs: 15,
+			Steps:      []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 15}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	store := db.NewMemoryStore()
+	defer store.Close()
+	orch := New(config.Config{
+		TargetURL:              targetSrv.URL,
+		PersonasURL:            personasSrv.URL,
+		APISuiteURL:            apiSrv.URL,
+		ArtifactsDir:           t.TempDir(),
+		ArtifactsRetentionRuns: 10,
+	}, store, nil, nil)
+
+	// 1. Browser runner returns `{}` while API runner passes -> must fail closed and reject baseline promotion
+	personasBody = `{}`
+	apiBody = ""
+	resEmpty, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil {
+		t.Fatalf("TriggerRun failed: %v", err)
+	}
+	if resEmpty.Status != "failed" || resEmpty.GatePassed || len(resEmpty.Defects) == 0 {
+		t.Fatalf("expected `{}` personas response to fail closed, got status=%q gate=%v defects=%d", resEmpty.Status, resEmpty.GatePassed, len(resEmpty.Defects))
+	}
+	if resEmpty.Defects[0].Persona != "personas-runner" || resEmpty.Defects[0].Severity != "critical" {
+		t.Fatalf("expected critical personas-runner defect, got %+v", resEmpty.Defects[0])
+	}
+	if _, promErr := orch.PromoteBaseline(ctx, resEmpty.ID, "main"); !errors.Is(promErr, ErrRunNotEligibleForBaseline) {
+		t.Fatalf("expected ErrRunNotEligibleForBaseline on H1 empty browser report, got %v", promErr)
+	}
+
+	// 2. Browser runner returns only 4 of 5 expected personas -> fails closed
+	partialResp := models.PersonasRunnerResponse{
+		RunID:     "__RUN_ID__",
+		TargetURL: targetSrv.URL,
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+			{Persona: "keyboard-a11y", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+			{Persona: "boundary-safety", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+			{Persona: "race-auth", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+		},
+	}
+	rawPartial, _ := json.Marshal(partialResp)
+	personasBody = string(rawPartial)
+	resPartial, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil || resPartial.Status != "failed" || resPartial.GatePassed {
+		t.Fatalf("expected missing 5th persona to fail closed, got status=%q gate=%v err=%v", resPartial.Status, resPartial.GatePassed, err)
+	}
+
+	// 3. Mismatched run_id -> fails closed
+	mismatchRun := partialResp
+	mismatchRun.RunID = "wrong-run-id"
+	mismatchRun.Results = append(mismatchRun.Results, models.PersonaRunResult{
+		Persona: "visual-stability", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}},
+	})
+	rawMismatchRun, _ := json.Marshal(mismatchRun)
+	personasBody = string(rawMismatchRun)
+	resBadRunID, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil || resBadRunID.Status != "failed" || resBadRunID.GatePassed {
+		t.Fatalf("expected mismatched run_id to fail closed, got status=%q gate=%v err=%v", resBadRunID.Status, resBadRunID.GatePassed, err)
+	}
+
+	// 4. Mismatched target_url -> fails closed
+	mismatchTarget := mismatchRun
+	mismatchTarget.RunID = "__RUN_ID__"
+	mismatchTarget.TargetURL = "http://wrong-target.example"
+	rawMismatchTarget, _ := json.Marshal(mismatchTarget)
+	personasBody = string(rawMismatchTarget)
+	resBadTarget, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil || resBadTarget.Status != "failed" || resBadTarget.GatePassed {
+		t.Fatalf("expected mismatched target_url to fail closed, got status=%q gate=%v err=%v", resBadTarget.Status, resBadTarget.GatePassed, err)
+	}
+
+	// 5. API worker returns `{}` while personas pass -> fails closed
+	personasBody = ""
+	apiBody = `{}`
+	resEmptyAPI, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil || resEmptyAPI.Status != "failed" || resEmptyAPI.GatePassed {
+		t.Fatalf("expected empty api-fuzzer `{}` response to fail closed, got status=%q gate=%v err=%v", resEmptyAPI.Status, resEmptyAPI.GatePassed, err)
+	}
+	if len(resEmptyAPI.Defects) == 0 || resEmptyAPI.Defects[0].Persona != "api-fuzzer" || resEmptyAPI.Defects[0].Severity != "critical" {
+		t.Fatalf("expected critical api-fuzzer defect on empty API response, got %+v", resEmptyAPI.Defects)
+	}
+
+	// 6. Explicit subset opts.Personas passes when requested persona returns, and fails when wrong persona returns
+	apiBody = ""
+	personasBody = ""
+	resSubsetOK, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull, Personas: []string{"subway-tunnel"}})
+	if err != nil || resSubsetOK.Status != "passed" || !resSubsetOK.GatePassed {
+		t.Fatalf("expected matching subset personas run to pass, got status=%q gate=%v err=%v reasons=%v", resSubsetOK.Status, resSubsetOK.GatePassed, err, resSubsetOK.GateReport.Reasons)
+	}
+
+	wrongPersonaResp := models.PersonasRunnerResponse{
+		RunID:     "__RUN_ID__",
+		TargetURL: targetSrv.URL,
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+		},
+	}
+	rawWrongPersona, _ := json.Marshal(wrongPersonaResp)
+	personasBody = string(rawWrongPersona)
+	resSubsetWrong, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull, Personas: []string{"subway-tunnel"}})
+	if err != nil || resSubsetWrong.Status != "failed" || resSubsetWrong.GatePassed {
+		t.Fatalf("expected mismatched requested persona to fail closed, got status=%q gate=%v err=%v", resSubsetWrong.Status, resSubsetWrong.GatePassed, err)
+	}
+}
+

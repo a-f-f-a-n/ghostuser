@@ -92,6 +92,18 @@ func ValidateRunForBaseline(run models.RunRecord) error {
 	return nil
 }
 
+var DefaultExpectedPersonas = []string{
+	"subway-tunnel",
+	"keyboard-a11y",
+	"boundary-safety",
+	"race-auth",
+	"visual-stability",
+}
+
+func NormalizeTargetURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
 func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
 	if resp.Status != "passed" && resp.Status != "failed" {
 		return fmt.Errorf("personas report has invalid status %q (expected \"passed\" or \"failed\")", resp.Status)
@@ -124,6 +136,36 @@ func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
 	return nil
 }
 
+func ValidatePersonasReportForRun(resp models.PersonasRunnerResponse, expectedRunID, expectedTargetURL string, expectedPersonas []string) error {
+	if err := ValidatePersonasReport(resp); err != nil {
+		return err
+	}
+	if expectedRunID != "" && strings.TrimSpace(resp.RunID) != expectedRunID {
+		return fmt.Errorf("personas report run_id %q does not match expected %q", resp.RunID, expectedRunID)
+	}
+	if expectedTargetURL != "" && NormalizeTargetURL(resp.TargetURL) != NormalizeTargetURL(expectedTargetURL) {
+		return fmt.Errorf("personas report target_url %q does not match expected %q", resp.TargetURL, expectedTargetURL)
+	}
+	seen := make(map[string]bool, len(resp.Results))
+	for _, pr := range resp.Results {
+		name := strings.TrimSpace(pr.Persona)
+		if seen[name] {
+			return fmt.Errorf("personas report contains duplicate persona %q", name)
+		}
+		seen[name] = true
+	}
+	for _, exp := range expectedPersonas {
+		name := strings.TrimSpace(exp)
+		if name == "" {
+			continue
+		}
+		if !seen[name] {
+			return fmt.Errorf("personas report missing expected persona %q", name)
+		}
+	}
+	return nil
+}
+
 func ValidateAPISuiteReport(resp models.APISuiteResponse) error {
 	if resp.Status != "passed" && resp.Status != "failed" {
 		return fmt.Errorf("api-fuzzer report has invalid status %q (expected \"passed\" or \"failed\")", resp.Status)
@@ -141,6 +183,19 @@ func ValidateAPISuiteReport(resp models.APISuiteResponse) error {
 		if st.Status != "passed" && st.Status != "failed" {
 			return fmt.Errorf("api-fuzzer step %d (%q) has invalid status %q", i, st.StepName, st.Status)
 		}
+	}
+	return nil
+}
+
+func ValidateAPISuiteReportForRun(resp models.APISuiteResponse, expectedRunID, expectedTargetURL string) error {
+	if err := ValidateAPISuiteReport(resp); err != nil {
+		return err
+	}
+	if expectedRunID != "" && strings.TrimSpace(resp.RunID) != expectedRunID {
+		return fmt.Errorf("api-fuzzer report run_id %q does not match expected %q", resp.RunID, expectedRunID)
+	}
+	if expectedTargetURL != "" && NormalizeTargetURL(resp.TargetURL) != NormalizeTargetURL(expectedTargetURL) {
+		return fmt.Errorf("api-fuzzer report target_url %q does not match expected %q", resp.TargetURL, expectedTargetURL)
 	}
 	return nil
 }
