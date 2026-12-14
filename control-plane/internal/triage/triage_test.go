@@ -589,3 +589,58 @@ func TestValidateRunnerReportsAndIncompleteEvaluateGate(t *testing.T) {
 		t.Fatal("expected EvaluateGate to fail closed on unrecognized persona status")
 	}
 }
+
+func TestEvaluateGateFailedStepNotMaskedByKnownDefect(t *testing.T) {
+	knownLow := models.DefectFinding{
+		Code:       "FUNCTIONAL_MINOR_WARNING",
+		Persona:    "api-fuzzer",
+		Category:   "functional",
+		Severity:   "low",
+		Title:      "Minor quirk",
+		Endpoint:   "/api/orders",
+		StackTrace: "minor",
+	}
+	lowFP := ComputeFingerprint(knownLow)
+	baselines := []models.BaselineMetric{
+		{
+			Key:               "suite:api-fuzzer",
+			Branch:            "main",
+			KnownFingerprints: []string{lowFP},
+		},
+	}
+
+	// API result has a failed step AND attaches a baselined known low defect — failed step must NOT be concealed.
+	apiFailedRun := models.RunRecord{
+		ID:      "pr-masked-api-fail",
+		Defects: []models.DefectFinding{knownLow},
+		APIResult: &models.APISuiteResponse{
+			RunID:     "pr-masked-api-fail",
+			TargetURL: "http://localhost:3000",
+			Status:    "failed",
+			Steps: []models.StepResult{
+				{Persona: "api-fuzzer", StepName: "openapi_crud", Status: "failed", DurationMs: 25},
+			},
+			Defects: []models.DefectFinding{knownLow},
+		},
+	}
+	if rep := EvaluateGate(&apiFailedRun, baselines); rep.Passed {
+		t.Fatal("expected failed API step/status not to be masked by attached baselined low defect")
+	}
+
+	// Persona result with failed step and attached known low defect must also fail closed.
+	personaFailedRun := models.RunRecord{
+		ID:      "pr-masked-persona-fail",
+		Defects: []models.DefectFinding{knownLow},
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "boundary-safety",
+				Status:  "failed",
+				Steps:   []models.StepResult{{Persona: "boundary-safety", StepName: "xss", Status: "failed", DurationMs: 30}},
+				Defects: []models.DefectFinding{knownLow},
+			},
+		},
+	}
+	if rep := EvaluateGate(&personaFailedRun, baselines); rep.Passed {
+		t.Fatal("expected failed persona step/status not to be masked by attached baselined low defect")
+	}
+}

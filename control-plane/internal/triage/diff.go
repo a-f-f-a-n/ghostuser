@@ -327,9 +327,9 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				hasFailedStep = true
 			}
 		}
-		if (pr.Status == "failed" || hasFailedStep) && len(pr.Defects) == 0 {
+		if pr.Status == "failed" || hasFailedStep {
 			report.Passed = false
-			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported failure status without defect record", pr.Persona))
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported failure status or failed step", pr.Persona))
 		}
 	}
 	if run.APIResult != nil {
@@ -355,9 +355,9 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				hasFailedStep = true
 			}
 		}
-		if (run.APIResult.Status == "failed" || hasFailedStep) && len(run.APIResult.Defects) == 0 {
+		if run.APIResult.Status == "failed" || hasFailedStep {
 			report.Passed = false
-			report.Reasons = append(report.Reasons, "api-fuzzer reported failure status without defect record")
+			report.Reasons = append(report.Reasons, "api-fuzzer reported failure status or failed step")
 		}
 	}
 

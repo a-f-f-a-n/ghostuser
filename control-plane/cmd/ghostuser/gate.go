@@ -211,5 +211,8 @@ func runGate(args []string) error {
 	if !run.GatePassed {
 		return fmt.Errorf("PR gate blocked: %s", strings.Join(run.GateReport.Reasons, "; "))
 	}
+	if run.Status != "passed" {
+		return fmt.Errorf("run failed with %d defect(s) (status=%q)", len(run.Defects), run.Status)
+	}
 	return nil
 }

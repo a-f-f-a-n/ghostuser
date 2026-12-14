@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ghostuser/control-plane/internal/models"
 	"github.com/ghostuser/control-plane/internal/remediation"
+	"github.com/ghostuser/control-plane/internal/triage"
 )
 
 func TestRunReplayRestoresChaosAndForwardsManifest(t *testing.T) {
@@ -503,6 +505,64 @@ func TestRunGateRejectsEmptyIncompleteAndMismatchedReports(t *testing.T) {
 		"--testplan-out", planOut,
 	}); err != nil {
 		t.Fatalf("expected matching valid reports (with trailing slash) to pass, got %v", err)
+	}
+}
+
+func TestRunGateRejectsFailedStepWithKnownBaselineDefect(t *testing.T) {
+	tmpDir := t.TempDir()
+	defect := models.DefectFinding{
+		Code:       "FUNCTIONAL_MINOR_WARNING",
+		Persona:    "api-fuzzer",
+		Category:   "functional",
+		Severity:   "low",
+		Title:      "Minor quirk",
+		Endpoint:   "/api/orders",
+		StackTrace: "minor",
+	}
+	fp := triage.ComputeFingerprint(defect)
+
+	baseBytes, err := json.Marshal([]models.BaselineMetric{
+		{
+			Key:               "suite:api-fuzzer",
+			Branch:            "main",
+			SourceRunID:       "base-1",
+			P95LatencyMs:      100,
+			KnownFingerprints: []string{fp},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseFile := filepath.Join(tmpDir, "baseline.json")
+	if err := os.WriteFile(baseFile, baseBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	apiReport := models.APISuiteResponse{
+		RunID:     "run-p2",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "failed",
+		Steps: []models.StepResult{
+			{Persona: "api-fuzzer", StepName: "failing_step", Status: "failed", DurationMs: 15},
+		},
+		Defects: []models.DefectFinding{defect},
+	}
+	apiBytes, err := json.Marshal(apiReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiPath := filepath.Join(tmpDir, "api-fail-known.json")
+	if err := os.WriteFile(apiPath, apiBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runGate([]string{
+		"--api-report", apiPath,
+		"--baseline", baseFile,
+		"--markdown-out", filepath.Join(tmpDir, "out.md"),
+		"--testplan-out", filepath.Join(tmpDir, "plan.md"),
+	}); err == nil {
+		t.Fatal("expected runGate to reject failed API step even when attached low-severity defect is in baseline")
 	}
 }
 
