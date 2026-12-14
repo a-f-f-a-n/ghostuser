@@ -1,6 +1,7 @@
 package triage
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -734,4 +735,70 @@ func TestValidateReportStatusConsistencyAndDuplicates(t *testing.T) {
 		t.Fatal("expected ValidateAPISuiteReport to reject passed aggregate with failed step")
 	}
 }
+
+func TestValidateBaselinesAndEvaluateGateDuplicateInvalidRejection(t *testing.T) {
+	validSet := []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 100},
+		{Key: "suite:api-fuzzer", Branch: "main", P95LatencyMs: 30},
+	}
+	if err := ValidateBaselines(validSet, []string{"persona:subway-tunnel", "suite:api-fuzzer"}, "main"); err != nil {
+		t.Fatalf("expected valid baseline set to pass, got %v", err)
+	}
+
+	// Empty slice rejected
+	if err := ValidateBaselines(nil, []string{"persona:subway-tunnel"}, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject empty baseline collection")
+	}
+
+	// Empty key rejected
+	if err := ValidateBaselines([]models.BaselineMetric{{Key: " ", Branch: "main"}}, nil, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject empty baseline key")
+	}
+
+	// Duplicate key rejected
+	dup := []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 100},
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 200},
+	}
+	if err := ValidateBaselines(dup, []string{"persona:subway-tunnel"}, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject duplicate baseline key")
+	}
+
+	// Wrong or missing branch rejected
+	if err := ValidateBaselines([]models.BaselineMetric{{Key: "persona:subway-tunnel", Branch: "", P95LatencyMs: 100}}, nil, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject missing branch")
+	}
+	if err := ValidateBaselines([]models.BaselineMetric{{Key: "persona:subway-tunnel", Branch: "staging", P95LatencyMs: 100}}, nil, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject mismatched branch")
+	}
+
+	// Missing required subject rejected
+	if err := ValidateBaselines([]models.BaselineMetric{{Key: "persona:subway-tunnel", Branch: "main"}}, []string{"persona:subway-tunnel", "suite:api-fuzzer"}, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject missing suite:api-fuzzer subject")
+	}
+
+	// Invalid negative or NaN metric rejected
+	if err := ValidateBaselines([]models.BaselineMetric{{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: math.NaN()}}, nil, "main"); err == nil {
+		t.Fatal("expected ValidateBaselines to reject NaN p95_latency_ms")
+	}
+
+	// EvaluateGate must fail closed on duplicate baseline keys or unused invalid baseline entries
+	cleanRun := models.RunRecord{
+		ID: "pr-clean",
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 50}}},
+		},
+	}
+	if rep := EvaluateGate(&cleanRun, dup); rep.Passed {
+		t.Fatal("expected EvaluateGate to fail closed on duplicate baseline keys")
+	}
+	unusedInvalid := []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 100},
+		{Key: "persona:other", Branch: "main", P95LatencyMs: -5},
+	}
+	if rep := EvaluateGate(&cleanRun, unusedInvalid); rep.Passed {
+		t.Fatal("expected EvaluateGate to fail closed when any baseline entry has invalid negative metric")
+	}
+}
+
 

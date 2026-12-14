@@ -404,7 +404,8 @@ func TestRunGateRejectsExportBaselineOnFailedRun(t *testing.T) {
 func TestRunGateRejectsEmptyIncompleteAndMismatchedReports(t *testing.T) {
 	tmpDir := t.TempDir()
 	baseFile := filepath.Join(tmpDir, "baseline.json")
-	if err := os.WriteFile(baseFile, []byte(`[]`), 0o644); err != nil {
+	validBaselineJSON := `[{"key":"persona:subway-tunnel","branch":"main","source_run_id":"base-1","p95_latency_ms":50},{"key":"suite:api-fuzzer","branch":"main","source_run_id":"base-1","p95_latency_ms":50}]`
+	if err := os.WriteFile(baseFile, []byte(validBaselineJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	mdOut := filepath.Join(tmpDir, "out.md")
@@ -599,5 +600,80 @@ func TestRunGateRejectsFailedAggregatePersonasReport(t *testing.T) {
 		t.Fatal("expected runGate to reject passed aggregate wrapping a failed child persona")
 	}
 }
+
+func TestRunGateRejectsNullEmptyIncompleteAndDuplicateBaselines(t *testing.T) {
+	tmpDir := t.TempDir()
+	mdOut := filepath.Join(tmpDir, "out.md")
+	planOut := filepath.Join(tmpDir, "plan.md")
+
+	// H3 exact repro: 90,000ms persona step with JSON null baseline
+	personasPath := filepath.Join(tmpDir, "personas-slow.json")
+	personasSlow := `{"run_id":"run-h3","target_url":"http://127.0.0.1:3000","status":"passed","results":[{"persona":"subway-tunnel","status":"passed","steps":[{"persona":"subway-tunnel","step_name":"load","status":"passed","duration_ms":90000}],"defects":[]}]}`
+	if err := os.WriteFile(personasPath, []byte(personasSlow), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apiPath := filepath.Join(tmpDir, "api-ok.json")
+	apiOK := `{"run_id":"run-h3","target_url":"http://127.0.0.1:3000","status":"passed","steps":[{"persona":"api-fuzzer","step_name":"contract","status":"passed","duration_ms":20}],"defects":[]}`
+	if err := os.WriteFile(apiPath, []byte(apiOK), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBase := func(name, content string) string {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	nullBase := writeBase("null-baseline.json", "null")
+	emptyBase := writeBase("empty-baseline.json", "[]")
+	dupBase := writeBase("dup-baseline.json", `[{"key":"persona:subway-tunnel","branch":"main","p95_latency_ms":50},{"key":"persona:subway-tunnel","branch":"main","p95_latency_ms":60},{"key":"suite:api-fuzzer","branch":"main","p95_latency_ms":30}]`)
+	wrongBranchBase := writeBase("wrong-branch.json", `[{"key":"persona:subway-tunnel","branch":"staging","p95_latency_ms":50},{"key":"suite:api-fuzzer","branch":"staging","p95_latency_ms":30}]`)
+	missingAPIBase := writeBase("missing-api.json", `[{"key":"persona:subway-tunnel","branch":"main","p95_latency_ms":95000}]`)
+	missingPersonaBase := writeBase("missing-persona.json", `[{"key":"suite:api-fuzzer","branch":"main","p95_latency_ms":50}]`)
+
+	for name, bPath := range map[string]string{
+		"null":            nullBase,
+		"empty":           emptyBase,
+		"duplicate":       dupBase,
+		"wrong_branch":    wrongBranchBase,
+		"missing_api":     missingAPIBase,
+		"missing_persona": missingPersonaBase,
+	} {
+		if err := runGate([]string{
+			"--personas-report", personasPath,
+			"--api-report", apiPath,
+			"--baseline", bPath,
+			"--markdown-out", mdOut,
+			"--testplan-out", planOut,
+		}); err == nil {
+			t.Fatalf("expected runGate to reject %s baseline", name)
+		}
+	}
+
+	// Bootstrap mode allows [] array explicitly, but still rejects null
+	if err := runGate([]string{
+		"--personas-report", personasPath,
+		"--api-report", apiPath,
+		"--baseline", emptyBase,
+		"--allow-empty-baseline",
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err != nil {
+		t.Fatalf("expected --allow-empty-baseline with [] to succeed, got %v", err)
+	}
+	if err := runGate([]string{
+		"--personas-report", personasPath,
+		"--api-report", apiPath,
+		"--baseline", nullBase,
+		"--allow-empty-baseline",
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected JSON null baseline to still be rejected even with --allow-empty-baseline")
+	}
+}
+
 
 

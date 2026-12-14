@@ -1,6 +1,7 @@
 package triage
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -297,6 +298,45 @@ func validateBaselineMetric(b models.BaselineMetric) (bool, string) {
 	return true, ""
 }
 
+func ValidateBaselines(baselines []models.BaselineMetric, expectedKeys []string, expectedBranch string) error {
+	if len(baselines) == 0 {
+		return errors.New("baseline collection is empty")
+	}
+	seen := make(map[string]bool, len(baselines))
+	for i, b := range baselines {
+		key := strings.TrimSpace(b.Key)
+		if key == "" {
+			return fmt.Errorf("baseline entry %d missing key", i)
+		}
+		if seen[key] {
+			return fmt.Errorf("baseline collection contains duplicate key %q", key)
+		}
+		seen[key] = true
+		if expectedBranch != "" {
+			branch := strings.TrimSpace(b.Branch)
+			if branch == "" {
+				return fmt.Errorf("baseline %q missing branch (expected %q)", key, expectedBranch)
+			}
+			if branch != expectedBranch {
+				return fmt.Errorf("baseline %q belongs to branch %q (expected %q)", key, branch, expectedBranch)
+			}
+		}
+		if ok, reason := validateBaselineMetric(b); !ok {
+			return fmt.Errorf("baseline %q has invalid metric: %s", key, reason)
+		}
+	}
+	for _, exp := range expectedKeys {
+		key := strings.TrimSpace(exp)
+		if key == "" {
+			continue
+		}
+		if !seen[key] {
+			return fmt.Errorf("baseline missing required subject %q", key)
+		}
+	}
+	return nil
+}
+
 func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) models.GateReport {
 	if run == nil {
 		return models.GateReport{
@@ -305,19 +345,38 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		}
 	}
 
+	report := models.GateReport{
+		Passed:  true,
+		Reasons: make([]string, 0),
+	}
+
 	baseByKey := make(map[string]models.BaselineMetric, len(baselines))
+	invalidBaseKeys := make(map[string]bool)
 	knownFPs := make(map[string]bool)
-	for _, b := range baselines {
-		baseByKey[b.Key] = b
+	for i, b := range baselines {
+		key := strings.TrimSpace(b.Key)
+		if key == "" {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("baseline entry %d missing key", i))
+			continue
+		}
+		if _, dup := baseByKey[key]; dup {
+			report.Passed = false
+			invalidBaseKeys[key] = true
+			report.Reasons = append(report.Reasons, fmt.Sprintf("baseline collection contains duplicate key %q", key))
+			continue
+		}
+		baseByKey[key] = b
+		if ok, reason := validateBaselineMetric(b); !ok {
+			report.Passed = false
+			invalidBaseKeys[key] = true
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s has invalid baseline metric: %s", key, reason))
+		}
 		for _, fp := range b.KnownFingerprints {
 			knownFPs[fp] = true
 		}
 	}
 
-	report := models.GateReport{
-		Passed:  true,
-		Reasons: make([]string, 0),
-	}
 	diffs := make([]models.MetricDiff, 0, len(run.PersonaResults)*3+1)
 
 	if len(run.PersonaResults) == 0 && run.APIResult == nil {
@@ -431,13 +490,9 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 	for _, pr := range run.PersonaResults {
 		subject := "persona:" + pr.Persona
 		base, hasBase := baseByKey[subject]
-		if hasBase {
-			if ok, reason := validateBaselineMetric(base); !ok {
-				report.Passed = false
-				report.Reasons = append(report.Reasons, fmt.Sprintf("%s has invalid baseline metric: %s", subject, reason))
-				hasBase = false
-				base = models.BaselineMetric{}
-			}
+		if hasBase && invalidBaseKeys[subject] {
+			hasBase = false
+			base = models.BaselineMetric{}
 		}
 
 		if pr.ConsoleErrors < 0 {
@@ -593,13 +648,9 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 	if run.APIResult != nil {
 		subject := "suite:api-fuzzer"
 		base, hasBase := baseByKey[subject]
-		if hasBase {
-			if ok, reason := validateBaselineMetric(base); !ok {
-				report.Passed = false
-				report.Reasons = append(report.Reasons, fmt.Sprintf("%s has invalid baseline metric: %s", subject, reason))
-				hasBase = false
-				base = models.BaselineMetric{}
-			}
+		if hasBase && invalidBaseKeys[subject] {
+			hasBase = false
+			base = models.BaselineMetric{}
 		}
 
 		hasInvalidAPIStepDuration := false

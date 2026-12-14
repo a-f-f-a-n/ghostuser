@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -18,6 +19,8 @@ func runGate(args []string) error {
 	personasPath := fs.String("personas-report", "", "Path to Playwright personas JSON report")
 	apiPath := fs.String("api-report", "", "Path to Python API fuzzer JSON report")
 	baselinePath := fs.String("baseline", "", "Path to golden main baseline JSON file")
+	baselineBranch := fs.String("baseline-branch", "main", "Expected branch in golden baseline JSON")
+	allowEmptyBaseline := fs.Bool("allow-empty-baseline", false, "Allow empty [] baseline collection when bootstrapping a new target")
 	branch := fs.String("branch", "pr-head", "Branch name")
 	targetURL := fs.String("target", "http://localhost:3000", "Target URL")
 	jaegerURL := fs.String("jaeger-url", "", "Jaeger UI URL for trace deep links")
@@ -136,8 +139,27 @@ func runGate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read baseline %s: %w", *baselinePath, err)
 		}
-		if err := json.Unmarshal(rawBase, &baselines); err != nil {
+		trimmedBase := bytes.TrimSpace(rawBase)
+		if len(trimmedBase) == 0 || bytes.Equal(trimmedBase, []byte("null")) {
+			return fmt.Errorf("invalid baseline %s: must be a JSON array, not null or empty", *baselinePath)
+		}
+		if err := json.Unmarshal(trimmedBase, &baselines); err != nil {
 			return fmt.Errorf("parse baseline %s: %w", *baselinePath, err)
+		}
+		if baselines == nil {
+			return fmt.Errorf("invalid baseline %s: decoded nil baseline collection", *baselinePath)
+		}
+		expectedKeys := make([]string, 0, len(run.PersonaResults)+1)
+		for _, pr := range run.PersonaResults {
+			expectedKeys = append(expectedKeys, "persona:"+pr.Persona)
+		}
+		if run.APIResult != nil {
+			expectedKeys = append(expectedKeys, "suite:api-fuzzer")
+		}
+		if !(*allowEmptyBaseline && len(baselines) == 0) {
+			if err := triage.ValidateBaselines(baselines, expectedKeys, strings.TrimSpace(*baselineBranch)); err != nil {
+				return fmt.Errorf("invalid baseline %s: %w", *baselinePath, err)
+			}
 		}
 	}
 
