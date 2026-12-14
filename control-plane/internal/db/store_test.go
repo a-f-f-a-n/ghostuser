@@ -274,3 +274,34 @@ func TestMemoryStoreReplaceBaselinesAtomic(t *testing.T) {
 		t.Fatalf("expected staging branch preserved untouched, got %+v err=%v", stagingGot, err)
 	}
 }
+
+func TestMemoryStoreUpsertBaselinesPreservesSiblings(t *testing.T) {
+	st := NewMemoryStore()
+	defer st.Close()
+	ctx := context.Background()
+
+	if err := st.UpsertBaselines(ctx, "main", nil); err == nil {
+		t.Fatal("expected empty UpsertBaselines to fail")
+	}
+	if err := st.ReplaceBaselines(ctx, "main", []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", SourceRunID: "run-1", P95LatencyMs: 200},
+		{Key: "suite:api-fuzzer", SourceRunID: "run-1", P95LatencyMs: 30},
+	}); err != nil {
+		t.Fatalf("ReplaceBaselines: %v", err)
+	}
+
+	if err := st.UpsertBaselines(ctx, "main", []models.BaselineMetric{
+		{Key: "suite:api-fuzzer", SourceRunID: "run-2", P95LatencyMs: 42},
+	}); err != nil {
+		t.Fatalf("UpsertBaselines: %v", err)
+	}
+
+	got, err := st.ListBaselines(ctx, "main")
+	if err != nil {
+		t.Fatalf("ListBaselines: %v", err)
+	}
+	if len(got) != 2 || got[0].Key != "persona:subway-tunnel" || got[0].SourceRunID != "run-1" || got[1].Key != "suite:api-fuzzer" || got[1].P95LatencyMs != 42 {
+		t.Fatalf("expected UpsertBaselines to update targeted key while preserving siblings, got %+v", got)
+	}
+}
+

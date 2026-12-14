@@ -353,6 +353,44 @@ func (p *PostgresStore) SaveBaseline(ctx context.Context, b models.BaselineMetri
 	return err
 }
 
+func upsertBaselineTx(ctx context.Context, tx pgx.Tx, branch string, now time.Time, b models.BaselineMetric) error {
+	b.Branch = branch
+	updatedAt := b.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+	fpsInput := b.KnownFingerprints
+	if fpsInput == nil {
+		fpsInput = make([]string, 0)
+	}
+	fps, err := json.Marshal(fpsInput)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO baselines (
+			baseline_key, branch, source_run_id, p95_latency_ms, lcp_ms, cls, inp_ms,
+			console_errors, a11y_critical_high, schema_drift_count, known_fingerprints, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		ON CONFLICT (baseline_key) DO UPDATE SET
+			branch = EXCLUDED.branch,
+			source_run_id = EXCLUDED.source_run_id,
+			p95_latency_ms = EXCLUDED.p95_latency_ms,
+			lcp_ms = EXCLUDED.lcp_ms,
+			cls = EXCLUDED.cls,
+			inp_ms = EXCLUDED.inp_ms,
+			console_errors = EXCLUDED.console_errors,
+			a11y_critical_high = EXCLUDED.a11y_critical_high,
+			schema_drift_count = EXCLUDED.schema_drift_count,
+			known_fingerprints = EXCLUDED.known_fingerprints,
+			updated_at = EXCLUDED.updated_at
+	`,
+		b.Branch+":"+b.Key, b.Branch, b.SourceRunID, b.P95LatencyMs, b.LCPMs, b.CLS, b.INPMs,
+		b.ConsoleErrors, b.A11yCriticalHigh, b.SchemaDriftCount, fps, updatedAt,
+	)
+	return err
+}
+
 func (p *PostgresStore) ReplaceBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error {
 	if len(baselines) == 0 {
 		return errors.New("replace baselines requires at least one metric")
@@ -372,40 +410,30 @@ func (p *PostgresStore) ReplaceBaselines(ctx context.Context, branch string, bas
 
 	now := time.Now().UTC()
 	for _, b := range baselines {
-		b.Branch = branch
-		updatedAt := b.UpdatedAt
-		if updatedAt.IsZero() {
-			updatedAt = now
-		}
-		fpsInput := b.KnownFingerprints
-		if fpsInput == nil {
-			fpsInput = make([]string, 0)
-		}
-		fps, err := json.Marshal(fpsInput)
-		if err != nil {
+		if err := upsertBaselineTx(ctx, tx, branch, now, b); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO baselines (
-				baseline_key, branch, source_run_id, p95_latency_ms, lcp_ms, cls, inp_ms,
-				console_errors, a11y_critical_high, schema_drift_count, known_fingerprints, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-			ON CONFLICT (baseline_key) DO UPDATE SET
-				branch = EXCLUDED.branch,
-				source_run_id = EXCLUDED.source_run_id,
-				p95_latency_ms = EXCLUDED.p95_latency_ms,
-				lcp_ms = EXCLUDED.lcp_ms,
-				cls = EXCLUDED.cls,
-				inp_ms = EXCLUDED.inp_ms,
-				console_errors = EXCLUDED.console_errors,
-				a11y_critical_high = EXCLUDED.a11y_critical_high,
-				schema_drift_count = EXCLUDED.schema_drift_count,
-				known_fingerprints = EXCLUDED.known_fingerprints,
-				updated_at = EXCLUDED.updated_at
-		`,
-			b.Branch+":"+b.Key, b.Branch, b.SourceRunID, b.P95LatencyMs, b.LCPMs, b.CLS, b.INPMs,
-			b.ConsoleErrors, b.A11yCriticalHigh, b.SchemaDriftCount, fps, updatedAt,
-		); err != nil {
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (p *PostgresStore) UpsertBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error {
+	if len(baselines) == 0 {
+		return errors.New("upsert baselines requires at least one metric")
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	for _, b := range baselines {
+		if err := upsertBaselineTx(ctx, tx, branch, now, b); err != nil {
 			return err
 		}
 	}

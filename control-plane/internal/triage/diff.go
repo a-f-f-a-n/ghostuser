@@ -57,7 +57,7 @@ func ComputeEndpointP95Ms(steps []models.StepResult) float64 {
 	return p95FromDurations(durs)
 }
 
-func ValidateRunForBaseline(run models.RunRecord) error {
+func validateRunCoreHealth(run models.RunRecord) error {
 	if run.Status != "passed" {
 		return fmt.Errorf("run %q has status %q (expected \"passed\")", run.ID, run.Status)
 	}
@@ -70,9 +70,21 @@ func ValidateRunForBaseline(run models.RunRecord) error {
 	if len(run.PersonaResults) == 0 && run.APIResult == nil {
 		return fmt.Errorf("run %q has no persona or API suite results", run.ID)
 	}
+	seenPersonas := make(map[string]bool, len(run.PersonaResults))
 	for _, pr := range run.PersonaResults {
+		name := strings.TrimSpace(pr.Persona)
+		if name == "" {
+			return fmt.Errorf("run %q contains persona result with empty name", run.ID)
+		}
+		if seenPersonas[name] {
+			return fmt.Errorf("run %q contains duplicate persona %q", run.ID, name)
+		}
+		seenPersonas[name] = true
 		if pr.Status != "passed" {
 			return fmt.Errorf("persona %q status is %q (expected \"passed\")", pr.Persona, pr.Status)
+		}
+		if len(pr.Steps) == 0 {
+			return fmt.Errorf("persona %q has zero executed steps", pr.Persona)
 		}
 		for _, st := range pr.Steps {
 			if st.Status != "passed" {
@@ -84,6 +96,9 @@ func ValidateRunForBaseline(run models.RunRecord) error {
 		if run.APIResult.Status != "passed" {
 			return fmt.Errorf("api-fuzzer status is %q (expected \"passed\")", run.APIResult.Status)
 		}
+		if len(run.APIResult.Steps) == 0 {
+			return fmt.Errorf("api-fuzzer has zero executed steps")
+		}
 		for _, st := range run.APIResult.Steps {
 			if st.Status != "passed" {
 				return fmt.Errorf("api-fuzzer step %q status is %q", st.StepName, st.Status)
@@ -91,6 +106,47 @@ func ValidateRunForBaseline(run models.RunRecord) error {
 		}
 	}
 	return nil
+}
+
+func ValidateRunForPartialBaseline(run models.RunRecord) error {
+	return validateRunCoreHealth(run)
+}
+
+func ValidateRunForFullBaseline(run models.RunRecord, expectedPersonas []string) error {
+	if err := validateRunCoreHealth(run); err != nil {
+		return err
+	}
+	if run.Mode != models.ModeFull && run.Mode != models.ModePRGate {
+		return fmt.Errorf("run %q has mode %q (full baseline promotion requires \"full\" or \"pr_gate\")", run.ID, run.Mode)
+	}
+	if run.APIResult == nil {
+		return fmt.Errorf("run %q is missing api-fuzzer results required for full baseline promotion", run.ID)
+	}
+	if len(expectedPersonas) == 0 {
+		expectedPersonas = DefaultExpectedPersonas
+	}
+	seen := make(map[string]bool, len(run.PersonaResults))
+	for _, pr := range run.PersonaResults {
+		seen[strings.TrimSpace(pr.Persona)] = true
+	}
+	for _, exp := range expectedPersonas {
+		name := strings.TrimSpace(exp)
+		if name == "" {
+			continue
+		}
+		if !seen[name] {
+			return fmt.Errorf("run %q is missing persona %q required for full baseline promotion", run.ID, name)
+		}
+	}
+	return nil
+}
+
+func ValidateRunForBaseline(run models.RunRecord) error {
+	return ValidateRunForFullBaseline(run, DefaultExpectedPersonas)
+}
+
+func IsEligibleForFullBaseline(run models.RunRecord) bool {
+	return ValidateRunForBaseline(run) == nil
 }
 
 var DefaultExpectedPersonas = []string{

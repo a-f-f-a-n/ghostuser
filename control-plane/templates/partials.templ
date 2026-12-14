@@ -1,6 +1,9 @@
 package templates
 
-import "github.com/ghostuser/control-plane/internal/models"
+import (
+	"github.com/ghostuser/control-plane/internal/models"
+	"github.com/ghostuser/control-plane/internal/triage"
+)
 
 templ OverviewPartial(data OverviewData) {
 <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -198,7 +201,7 @@ templ RunsTablePartial(runs []models.RunRecord, jaegerURL string) {
               <td class="px-4 py-2.5">
                 <div class="flex items-center gap-2">
                   <a href={ templ.SafeURL("/runs/" + r.ID) } class="rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100">Inspect</a>
-                  if r.Status == "passed" && r.GatePassed && len(r.Defects) == 0 {
+                  if triage.IsEligibleForFullBaseline(r) {
                     <button
                       type="button"
                       hx-post={ "/partials/baselines/promote?run_id=" + r.ID }

@@ -151,6 +151,15 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || len(replacedMain) != 2 || replacedMain[0].Key != "persona:visual-stability" {
 		t.Fatalf("expected atomic main baseline replacement, got %+v err=%v", replacedMain, err)
 	}
+	if err := pg.UpsertBaselines(ctx, "main", []models.BaselineMetric{
+		{Key: "suite:api-fuzzer", SourceRunID: "pg-run-partial", P95LatencyMs: 44},
+	}); err != nil {
+		t.Fatalf("UpsertBaselines main: %v", err)
+	}
+	upsertedMain, err := pg.ListBaselines(ctx, "main")
+	if err != nil || len(upsertedMain) != 2 || upsertedMain[0].SourceRunID != "pg-run-new" || upsertedMain[1].SourceRunID != "pg-run-partial" || upsertedMain[1].P95LatencyMs != 44 {
+		t.Fatalf("expected UpsertBaselines to preserve visual-stability and update api-fuzzer, got %+v err=%v", upsertedMain, err)
+	}
 	stagingBase, err := pg.ListBaselines(ctx, "staging")
 	if err != nil || len(stagingBase) != 1 || stagingBase[0].Key != "persona:keep-staging" {
 		t.Fatalf("expected staging branch untouched, got %+v err=%v", stagingBase, err)

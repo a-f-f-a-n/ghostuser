@@ -31,6 +31,7 @@ type Store interface {
 
 	SaveBaseline(ctx context.Context, baseline models.BaselineMetric) error
 	ReplaceBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error
+	UpsertBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error
 	ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error)
 
 	SaveRemediation(ctx context.Context, event models.RemediationEvent) error
@@ -271,6 +272,31 @@ func (m *MemoryStore) ReplaceBaselines(_ context.Context, branch string, baselin
 			delete(m.baselines, k)
 		}
 	}
+	now := time.Now().UTC()
+	for _, b := range baselines {
+		b.Branch = branch
+		if b.UpdatedAt.IsZero() {
+			b.UpdatedAt = now
+		}
+		if b.KnownFingerprints != nil {
+			b.KnownFingerprints = append([]string(nil), b.KnownFingerprints...)
+		} else {
+			b.KnownFingerprints = make([]string, 0)
+		}
+		m.baselines[branch+":"+b.Key] = b
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpsertBaselines(_ context.Context, branch string, baselines []models.BaselineMetric) error {
+	if len(baselines) == 0 {
+		return errors.New("upsert baselines requires at least one metric")
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	for _, b := range baselines {
 		b.Branch = branch

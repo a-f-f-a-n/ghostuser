@@ -387,6 +387,27 @@ func (o *Orchestrator) PromoteBaseline(ctx context.Context, runID, branch string
 	return baselines, nil
 }
 
+func (o *Orchestrator) UpsertBaselineFromRun(ctx context.Context, runID, branch string) ([]models.BaselineMetric, error) {
+	if branch == "" {
+		branch = "main"
+	}
+	run, err := o.store.GetRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := triage.ValidateRunForPartialBaseline(run); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRunNotEligibleForBaseline, err)
+	}
+	baselines := triage.BuildBaselinesFromRun(run, branch)
+	if err := o.store.UpsertBaselines(ctx, branch, baselines); err != nil {
+		return nil, err
+	}
+	if o.broker != nil {
+		o.broker.Publish("baseline-promoted", runID)
+	}
+	return baselines, nil
+}
+
 func (o *Orchestrator) callPersonasRunner(
 	ctx context.Context,
 	runID, traceparent string,

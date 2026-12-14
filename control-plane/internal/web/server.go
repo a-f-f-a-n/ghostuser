@@ -104,6 +104,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}/report.md", s.handleGetRunMarkdownAPI)
 	mux.HandleFunc("GET /api/v1/baselines", s.handleListBaselinesAPI)
 	mux.HandleFunc("POST /api/v1/baselines/promote", s.handlePromoteBaselineAPI)
+	mux.HandleFunc("POST /api/v1/baselines/update", s.handleUpdateBaselinesAPI)
 	mux.HandleFunc("GET /api/v1/defects", s.handleListDefectsAPI)
 	mux.HandleFunc("GET /api/v1/canary/status", s.handleCanaryStatusAPI)
 	mux.HandleFunc("POST /api/v1/canary/probe", s.handleCanaryProbeAPI)
@@ -544,6 +545,18 @@ func (s *Server) handleListBaselinesAPI(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request) {
+	s.handleBaselineMutationAPI(w, r, s.orch.PromoteBaseline)
+}
+
+func (s *Server) handleUpdateBaselinesAPI(w http.ResponseWriter, r *http.Request) {
+	s.handleBaselineMutationAPI(w, r, s.orch.UpsertBaselineFromRun)
+}
+
+func (s *Server) handleBaselineMutationAPI(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(ctx context.Context, runID, branch string) ([]models.BaselineMetric, error),
+) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		RunID  string `json:"run_id"`
@@ -560,7 +573,7 @@ func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "run_id is required"})
 		return
 	}
-	baselines, err := s.orch.PromoteBaseline(r.Context(), body.RunID, body.Branch)
+	baselines, err := fn(r.Context(), body.RunID, body.Branch)
 	if errors.Is(err, db.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
 		return

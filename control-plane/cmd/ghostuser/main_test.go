@@ -399,6 +399,24 @@ func TestRunGateRejectsExportBaselineOnFailedRun(t *testing.T) {
 	if _, statErr := os.Stat(exportOut); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no baseline file written for failed run, statErr=%v", statErr)
 	}
+
+	// Partial passing run (API-only without all 5 personas) must also be rejected for --export-baseline
+	apiOnlyPath := filepath.Join(tmpDir, "api-pass-partial.json")
+	if err := os.WriteFile(apiOnlyPath, []byte(`{"run_id":"r-partial","target_url":"http://x","status":"passed","steps":[{"persona":"api-fuzzer","step_name":"contract","status":"passed","duration_ms":10}],"defects":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exportPartial := filepath.Join(tmpDir, "exported-partial.json")
+	if err := runGate([]string{
+		"--api-report", apiOnlyPath,
+		"--markdown-out", filepath.Join(tmpDir, "out-partial.md"),
+		"--testplan-out", filepath.Join(tmpDir, "plan-partial.md"),
+		"--export-baseline", exportPartial,
+	}); err == nil {
+		t.Fatal("expected --export-baseline to reject a partial (API-only) run")
+	}
+	if _, statErr := os.Stat(exportPartial); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no baseline file written for partial run, statErr=%v", statErr)
+	}
 }
 
 func TestRunGateRejectsEmptyIncompleteAndMismatchedReports(t *testing.T) {

@@ -53,12 +53,38 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 		TraceID:    "4bf92f3577b34da6a3ce929d0e0e4736",
 		PersonaResults: []models.PersonaRunResult{
 			{
+				Persona: "subway-tunnel",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "subway-tunnel", StepName: "transfer", Status: "passed", DurationMs: 50}},
+			},
+			{
+				Persona: "keyboard-a11y",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "keyboard-a11y", StepName: "tab", Status: "passed", DurationMs: 35}},
+			},
+			{
+				Persona: "boundary-safety",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "boundary-safety", StepName: "unicode", Status: "passed", DurationMs: 40}},
+			},
+			{
+				Persona: "race-auth",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "race-auth", StepName: "idor", Status: "passed", DurationMs: 30}},
+			},
+			{
 				Persona: "visual-stability",
 				Status:  "passed",
 				HarPath: "run-test-1/visual-stability.har",
 				Steps:   []models.StepResult{{Persona: "visual-stability", StepName: "load", Status: "passed", DurationMs: 42}},
 				Vitals:  models.WebVitals{LCPMs: 120, CLS: 0.002},
 			},
+		},
+		APIResult: &models.APISuiteResponse{
+			RunID:     "run-test-1",
+			TargetURL: "http://demo-target:3000",
+			Status:    "passed",
+			Steps:     []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 25}},
 		},
 		GateReport: models.GateReport{Passed: true},
 		CreatedAt:  time.Now().UTC(),
@@ -371,5 +397,53 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 	bodyRuns := runsHTMLRec.Body.String()
 	if strings.Contains(bodyRuns, "run_id=run-failed-1") || !strings.Contains(bodyRuns, "run_id=run-test-1") || !strings.Contains(bodyRuns, "Ineligible") {
 		t.Fatalf("expected Promote main hidden for run-failed-1 and visible for run-test-1")
+	}
+
+	// 13. Partial passing run gets 409 on /api/v1/baselines/promote, renders Ineligible, and updates single key via /api/v1/baselines/update
+	partialRun := models.RunRecord{
+		ID:         "run-partial-1",
+		Branch:     "main",
+		Mode:       models.ModeFull,
+		TargetURL:  "http://demo-target:3000",
+		Status:     "passed",
+		GatePassed: true,
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "subway-tunnel",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "subway-tunnel", StepName: "transfer", Status: "passed", DurationMs: 77}},
+			},
+		},
+		CreatedAt: time.Now().UTC().Add(time.Second),
+	}
+	if err := store.SaveRun(context.Background(), partialRun); err != nil {
+		t.Fatal(err)
+	}
+
+	promPartialReq := httptest.NewRequest(http.MethodPost, "/api/v1/baselines/promote", strings.NewReader(`{"run_id":"run-partial-1","branch":"main"}`))
+	promPartialReq.Header.Set("Content-Type", "application/json")
+	promPartialRec := httptest.NewRecorder()
+	handler.ServeHTTP(promPartialRec, promPartialReq)
+	if promPartialRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict promoting partial run via /api/v1/baselines/promote, got %d body=%s", promPartialRec.Code, promPartialRec.Body.String())
+	}
+
+	runsPartialReq := httptest.NewRequest(http.MethodGet, "/partials/runs", nil)
+	runsPartialRec := httptest.NewRecorder()
+	handler.ServeHTTP(runsPartialRec, runsPartialReq)
+	if strings.Contains(runsPartialRec.Body.String(), "run_id=run-partial-1") {
+		t.Fatalf("expected Promote main button hidden for partial run run-partial-1")
+	}
+
+	updPartialReq := httptest.NewRequest(http.MethodPost, "/api/v1/baselines/update", strings.NewReader(`{"run_id":"run-partial-1","branch":"main"}`))
+	updPartialReq.Header.Set("Content-Type", "application/json")
+	updPartialRec := httptest.NewRecorder()
+	handler.ServeHTTP(updPartialRec, updPartialReq)
+	if updPartialRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/baselines/update for partial run, got %d body=%s", updPartialRec.Code, updPartialRec.Body.String())
+	}
+	basesAfterUpd, err := store.ListBaselines(context.Background(), "main")
+	if err != nil || len(basesAfterUpd) != 6 {
+		t.Fatalf("expected all 6 baseline keys preserved after partial update, got %d err=%v", len(basesAfterUpd), err)
 	}
 }

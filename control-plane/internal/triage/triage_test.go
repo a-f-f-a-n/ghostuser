@@ -385,24 +385,63 @@ func TestStableFingerprintSeparatesIdentityFromMeasurements(t *testing.T) {
 }
 
 func TestValidateRunForBaseline(t *testing.T) {
+	personaResults := make([]models.PersonaRunResult, 0, len(DefaultExpectedPersonas))
+	for _, pName := range DefaultExpectedPersonas {
+		personaResults = append(personaResults, models.PersonaRunResult{
+			Persona: pName,
+			Status:  "passed",
+			Steps:   []models.StepResult{{Persona: pName, StepName: "load", Status: "passed", DurationMs: 50}},
+		})
+	}
 	validRun := models.RunRecord{
-		ID:         "r-valid",
-		Status:     "passed",
-		GatePassed: true,
-		PersonaResults: []models.PersonaRunResult{
-			{
-				Persona: "visual-stability",
-				Status:  "passed",
-				Steps:   []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 50}},
-			},
-		},
+		ID:             "r-valid",
+		Mode:           models.ModeFull,
+		Status:         "passed",
+		GatePassed:     true,
+		PersonaResults: personaResults,
 		APIResult: &models.APISuiteResponse{
 			Status: "passed",
 			Steps:  []models.StepResult{{StepName: "contract", Status: "passed", DurationMs: 25}},
 		},
 	}
 	if err := ValidateRunForBaseline(validRun); err != nil {
-		t.Fatalf("expected valid run to be eligible, got %v", err)
+		t.Fatalf("expected full healthy run to be eligible, got %v", err)
+	}
+	if !IsEligibleForFullBaseline(validRun) {
+		t.Fatal("expected IsEligibleForFullBaseline to return true for full healthy run")
+	}
+
+	// Partial persona run is rejected by full replacement guard, but allowed by partial baseline upsert
+	partialRun := validRun
+	partialRun.PersonaResults = validRun.PersonaResults[:1]
+	if err := ValidateRunForBaseline(partialRun); err == nil {
+		t.Fatal("expected ValidateRunForBaseline to reject partial persona run")
+	}
+	if IsEligibleForFullBaseline(partialRun) {
+		t.Fatal("expected IsEligibleForFullBaseline to return false for partial run")
+	}
+	if err := ValidateRunForPartialBaseline(partialRun); err != nil {
+		t.Fatalf("expected ValidateRunForPartialBaseline to accept healthy partial run, got %v", err)
+	}
+
+	// Missing APIResult is rejected by full replacement guard, but allowed by partial upsert
+	missingAPI := validRun
+	missingAPI.APIResult = nil
+	if err := ValidateRunForBaseline(missingAPI); err == nil {
+		t.Fatal("expected ValidateRunForBaseline to reject run missing APIResult")
+	}
+	if err := ValidateRunForPartialBaseline(missingAPI); err != nil {
+		t.Fatalf("expected ValidateRunForPartialBaseline to accept personas-only healthy run, got %v", err)
+	}
+
+	// Canary mode is rejected by full replacement guard, even with results present
+	canaryRun := validRun
+	canaryRun.Mode = models.ModeCanary
+	if err := ValidateRunForBaseline(canaryRun); err == nil {
+		t.Fatal("expected ValidateRunForBaseline to reject canary mode run")
+	}
+	if err := ValidateRunForPartialBaseline(canaryRun); err != nil {
+		t.Fatalf("expected ValidateRunForPartialBaseline to accept canary run, got %v", err)
 	}
 
 	failedStatus := validRun
@@ -423,19 +462,15 @@ func TestValidateRunForBaseline(t *testing.T) {
 		t.Fatal("expected run with defects to be rejected")
 	}
 
-	emptyResults := models.RunRecord{ID: "r-empty", Status: "passed", GatePassed: true}
+	emptyResults := models.RunRecord{ID: "r-empty", Mode: models.ModeFull, Status: "passed", GatePassed: true}
 	if err := ValidateRunForBaseline(emptyResults); err == nil {
 		t.Fatal("expected empty run with no results to be rejected")
 	}
 
 	failedStep := validRun
-	failedStep.PersonaResults = []models.PersonaRunResult{
-		{
-			Persona: "visual-stability",
-			Status:  "passed",
-			Steps:   []models.StepResult{{StepName: "load", Status: "failed", DurationMs: 50}},
-		},
-	}
+	failedStepPersonas := append([]models.PersonaRunResult(nil), validRun.PersonaResults...)
+	failedStepPersonas[0].Steps = []models.StepResult{{StepName: "load", Status: "failed", DurationMs: 50}}
+	failedStep.PersonaResults = failedStepPersonas
 	if err := ValidateRunForBaseline(failedStep); err == nil {
 		t.Fatal("expected run with failed step to be rejected")
 	}

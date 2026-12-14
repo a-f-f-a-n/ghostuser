@@ -23,6 +23,7 @@ type failingBaselineStore struct {
 	*db.MemoryStore
 	listBaselinesErr error
 	replaceErr       error
+	upsertErr        error
 }
 
 func (f *failingBaselineStore) ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error) {
@@ -37,6 +38,13 @@ func (f *failingBaselineStore) ReplaceBaselines(ctx context.Context, branch stri
 		return f.replaceErr
 	}
 	return f.MemoryStore.ReplaceBaselines(ctx, branch, baselines)
+}
+
+func (f *failingBaselineStore) UpsertBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error {
+	if f.upsertErr != nil {
+		return f.upsertErr
+	}
+	return f.MemoryStore.UpsertBaselines(ctx, branch, baselines)
 }
 
 func TestPruneOldArtifactsPreservesRecentAndBaselineRuns(t *testing.T) {
@@ -346,7 +354,7 @@ func TestPromoteBaselineUsesAtomicReplace(t *testing.T) {
 	baseStore := db.NewMemoryStore()
 	defer baseStore.Close()
 
-	// Seed an obsolete baseline key that must disappear when promoting a newer run.
+	// Seed an obsolete baseline key that must disappear when promoting a newer full run.
 	if err := baseStore.SaveBaseline(ctx, models.BaselineMetric{
 		Key:         "persona:obsolete-persona",
 		Branch:      "main",
@@ -356,16 +364,16 @@ func TestPromoteBaselineUsesAtomicReplace(t *testing.T) {
 	}
 
 	healthyRun := models.RunRecord{
-		ID:         "run-promote-ok",
-		Branch:     "main",
-		Status:     "passed",
-		GatePassed: true,
-		PersonaResults: []models.PersonaRunResult{
-			{
-				Persona: "visual-stability",
-				Status:  "passed",
-				Steps:   []models.StepResult{{Persona: "visual-stability", StepName: "load", Status: "passed", DurationMs: 40}},
-			},
+		ID:             "run-promote-ok",
+		Branch:         "main",
+		Mode:           models.ModeFull,
+		Status:         "passed",
+		GatePassed:     true,
+		PersonaResults: buildMockPersonaResults(nil),
+		APIResult: &models.APISuiteResponse{
+			RunID:  "run-promote-ok",
+			Status: "passed",
+			Steps:  []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 25}},
 		},
 		CreatedAt: time.Now().UTC(),
 	}
@@ -380,22 +388,125 @@ func TestPromoteBaselineUsesAtomicReplace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PromoteBaseline: %v", err)
 	}
-	if len(promoted) != 1 || promoted[0].Key != "persona:visual-stability" {
-		t.Fatalf("unexpected promoted baselines: %+v", promoted)
+	if len(promoted) != 6 {
+		t.Fatalf("expected 6 promoted baselines (5 personas + api-fuzzer), got %+v", promoted)
 	}
 
 	listed, err := baseStore.ListBaselines(ctx, "main")
 	if err != nil {
 		t.Fatalf("ListBaselines: %v", err)
 	}
-	if len(listed) != 1 || listed[0].Key != "persona:visual-stability" {
-		t.Fatalf("expected obsolete key removed atomically, got %+v", listed)
+	if len(listed) != 6 {
+		t.Fatalf("expected obsolete key replaced atomically with 6 full baseline keys, got %+v", listed)
+	}
+	for _, b := range listed {
+		if b.Key == "persona:obsolete-persona" {
+			t.Fatalf("expected obsolete key removed atomically, still found in %+v", listed)
+		}
 	}
 
 	// Error from ReplaceBaselines propagates cleanly.
 	wrapped.replaceErr = errors.New("tx aborted")
 	if _, err := orch.PromoteBaseline(ctx, "run-promote-ok", "main"); err == nil || !strings.Contains(err.Error(), "tx aborted") {
 		t.Fatalf("expected ReplaceBaselines error propagated, got %v", err)
+	}
+}
+
+func TestPromoteBaselineRejectsPartialRunAndUpsertPreservesSiblings(t *testing.T) {
+	ctx := context.Background()
+	baseStore := db.NewMemoryStore()
+	defer baseStore.Close()
+	wrapped := &failingBaselineStore{MemoryStore: baseStore}
+	orch := New(config.Config{}, wrapped, nil, nil)
+
+	fullRun := models.RunRecord{
+		ID:             "run-full-1",
+		Branch:         "main",
+		Mode:           models.ModeFull,
+		Status:         "passed",
+		GatePassed:     true,
+		PersonaResults: buildMockPersonaResults(nil),
+		APIResult: &models.APISuiteResponse{
+			RunID:  "run-full-1",
+			Status: "passed",
+			Steps:  []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 25}},
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := baseStore.SaveRun(ctx, fullRun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.PromoteBaseline(ctx, "run-full-1", "main"); err != nil {
+		t.Fatalf("PromoteBaseline full run failed: %v", err)
+	}
+
+	// Partial 1-persona passing run must be rejected by PromoteBaseline without deleting existing baselines
+	partialRun := models.RunRecord{
+		ID:         "run-partial-1",
+		Branch:     "main",
+		Mode:       models.ModeFull,
+		Status:     "passed",
+		GatePassed: true,
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "visual-stability",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "visual-stability", StepName: "load", Status: "passed", DurationMs: 99}},
+			},
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := baseStore.SaveRun(ctx, partialRun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.PromoteBaseline(ctx, "run-partial-1", "main"); !errors.Is(err, ErrRunNotEligibleForBaseline) {
+		t.Fatalf("expected PromoteBaseline to reject partial run with ErrRunNotEligibleForBaseline, got %v", err)
+	}
+
+	// Canary mode run is also rejected for full PromoteBaseline
+	canaryRun := fullRun
+	canaryRun.ID = "run-canary-1"
+	canaryRun.Mode = models.ModeCanary
+	if err := baseStore.SaveRun(ctx, canaryRun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.PromoteBaseline(ctx, "run-canary-1", "main"); !errors.Is(err, ErrRunNotEligibleForBaseline) {
+		t.Fatalf("expected PromoteBaseline to reject canary run, got %v", err)
+	}
+
+	// Verify all 6 keys from run-full-1 are still intact
+	afterReject, err := baseStore.ListBaselines(ctx, "main")
+	if err != nil || len(afterReject) != 6 {
+		t.Fatalf("expected 6 existing baselines preserved after rejected partial promotion, got %d err=%v", len(afterReject), err)
+	}
+
+	// UpsertBaselineFromRun deliberately updates only the partial run's key while preserving the other 5 keys
+	updated, err := orch.UpsertBaselineFromRun(ctx, "run-partial-1", "main")
+	if err != nil {
+		t.Fatalf("UpsertBaselineFromRun partial failed: %v", err)
+	}
+	if len(updated) != 1 || updated[0].Key != "persona:visual-stability" {
+		t.Fatalf("expected 1 updated baseline key, got %+v", updated)
+	}
+
+	afterUpsert, err := baseStore.ListBaselines(ctx, "main")
+	if err != nil || len(afterUpsert) != 6 {
+		t.Fatalf("expected 6 baselines preserved after UpsertBaselineFromRun, got %d err=%v", len(afterUpsert), err)
+	}
+	for _, b := range afterUpsert {
+		if b.Key == "persona:visual-stability" {
+			if b.SourceRunID != "run-partial-1" || b.P95LatencyMs != 99 {
+				t.Fatalf("expected persona:visual-stability updated from run-partial-1, got %+v", b)
+			}
+		} else if b.SourceRunID != "run-full-1" {
+			t.Fatalf("expected sibling key %s preserved from run-full-1, got %+v", b.Key, b)
+		}
+	}
+
+	// UpsertBaselines DB error propagates cleanly
+	wrapped.upsertErr = errors.New("upsert aborted")
+	if _, err := orch.UpsertBaselineFromRun(ctx, "run-partial-1", "main"); err == nil || !strings.Contains(err.Error(), "upsert aborted") {
+		t.Fatalf("expected UpsertBaselines error propagated, got %v", err)
 	}
 }
 
