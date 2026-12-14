@@ -289,12 +289,15 @@ func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	baselines, err := o.store.ListBaselines(ctx, "")
+	if err != nil {
+		log.Printf("warning: aborting artifact pruning because baseline lookup failed: %v", err)
+		return
+	}
 	pinned := make(map[string]bool)
-	if baselines, err := o.store.ListBaselines(ctx, ""); err == nil {
-		for _, b := range baselines {
-			if b.SourceRunID != "" {
-				pinned[b.SourceRunID] = true
-			}
+	for _, b := range baselines {
+		if b.SourceRunID != "" {
+			pinned[b.SourceRunID] = true
 		}
 	}
 

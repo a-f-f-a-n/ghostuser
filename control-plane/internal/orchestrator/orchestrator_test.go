@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,18 @@ import (
 	"github.com/ghostuser/control-plane/internal/db"
 	"github.com/ghostuser/control-plane/internal/models"
 )
+
+type failingBaselineStore struct {
+	*db.MemoryStore
+	listBaselinesErr error
+}
+
+func (f *failingBaselineStore) ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error) {
+	if f.listBaselinesErr != nil {
+		return nil, f.listBaselinesErr
+	}
+	return f.MemoryStore.ListBaselines(ctx, branch)
+}
 
 func TestPruneOldArtifactsPreservesRecentAndBaselineRuns(t *testing.T) {
 	ctx := context.Background()
@@ -188,5 +201,52 @@ func TestTriggerRunFullFlowAndRunnerErrors(t *testing.T) {
 	}
 	if res3.Defects[0].Persona != "api-fuzzer" || res3.Defects[0].Severity != "critical" {
 		t.Fatalf("expected critical api-fuzzer reliability defect, got %+v", res3.Defects[0])
+	}
+}
+
+func TestPruneOldArtifactsAbortsOnBaselineLookupError(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	baseStore := db.NewMemoryStore()
+	defer baseStore.Close()
+	if err := baseStore.SaveBaseline(ctx, models.BaselineMetric{
+		Key:         "persona:subway-tunnel",
+		Branch:      "main",
+		SourceRunID: "run-001",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runs := []string{"run-001", "run-002", "run-003"}
+	now := time.Now().UTC()
+	for i, id := range runs {
+		dir := filepath.Join(tmpDir, id)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "trace.zip"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(dir, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wrapped := &failingBaselineStore{
+		MemoryStore:      baseStore,
+		listBaselinesErr: errors.New("postgres timeout"),
+	}
+	orch := New(config.Config{
+		ArtifactsDir:           tmpDir,
+		ArtifactsRetentionRuns: 1,
+	}, wrapped, nil, nil)
+	orch.PruneOldArtifacts(ctx)
+
+	for _, id := range runs {
+		if _, err := os.Stat(filepath.Join(tmpDir, id)); err != nil {
+			t.Fatalf("expected artifact dir %s to be preserved when ListBaselines errors: %v", id, err)
+		}
 	}
 }
