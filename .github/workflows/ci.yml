@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   lint-and-unit-tests:
-    name: Unit, Lint & Contract Tests (Go / TS / Python / Java / Bash)
+    name: Unit, Lint & Contract Tests (Go / TS / Python / Bash)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,13 +31,6 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
-
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
 
       - name: Test demo-target (TS + Express)
         working-directory: demo-target
@@ -67,8 +60,10 @@ jobs:
           bash -n runbooks/*.sh
           uv run --project api-suite --extra dev pytest -v runbooks/tests
 
-      - name: Test Java JUnit 5 Contract Suite
-        run: mvn -f java-contract-tests/pom.xml -B test
+      - name: Test Benchmarks & Static Checks
+        run: |
+          uv run --project api-suite --extra dev ruff check benchmarks/ runbooks/
+          uv run --project api-suite --extra dev pytest -v benchmarks/tests
 
       - name: Test Go Control Plane (Tailwind v4 + Templ + race)
         working-directory: control-plane
@@ -103,12 +98,6 @@ jobs:
         with:
           python-version: "3.13"
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
-
       - name: Build demo-target & personas + install Playwright Chromium
         run: |
           (cd demo-target && npm ci && npm run build)
@@ -116,7 +105,7 @@ jobs:
           (cd api-suite && uv sync --all-extras)
           (cd control-plane && npm ci && npm run css && go install github.com/a-h/templ/cmd/templ@v0.3.1118 && templ generate && go build -o ../ghostuser-gate ./cmd/ghostuser)
 
-      - name: Run GhostUser Personas, API Fuzzer, Java Contract Suite & PR Gate
+      - name: Run GhostUser Personas, API Fuzzer & PR Gate
         id: gate
         run: |
           mkdir -p ghostuser-artifacts
@@ -139,9 +128,6 @@ jobs:
           fi
 
           set +e
-          GHOSTUSER_TARGET_URL=http://127.0.0.1:3000 mvn -f java-contract-tests/pom.xml -B test
-          JAVA_EXIT=$?
-
           node personas/dist/index.js run \
             --target http://127.0.0.1:3000 \
             --run-id "ci-${GITHUB_RUN_ID:-local}" \
@@ -172,13 +158,12 @@ jobs:
           fi
           set -e
 
-          echo "java_exit=$JAVA_EXIT" >> "$GITHUB_OUTPUT"
           echo "personas_exit=$PERSONAS_EXIT" >> "$GITHUB_OUTPUT"
           echo "api_exit=$API_EXIT" >> "$GITHUB_OUTPUT"
           echo "gate_exit=$GATE_EXIT" >> "$GITHUB_OUTPUT"
 
-          if [ "$JAVA_EXIT" -ne 0 ] || [ "$PERSONAS_EXIT" -ne 0 ] || [ "$API_EXIT" -ne 0 ] || [ "$GATE_EXIT" -ne 0 ]; then
-            echo "CI Gate failed (java=$JAVA_EXIT personas=$PERSONAS_EXIT api=$API_EXIT gate=$GATE_EXIT)"
+          if [ "$PERSONAS_EXIT" -ne 0 ] || [ "$API_EXIT" -ne 0 ] || [ "$GATE_EXIT" -ne 0 ]; then
+            echo "CI Gate failed (personas=$PERSONAS_EXIT api=$API_EXIT gate=$GATE_EXIT)"
             exit 1
           fi
 

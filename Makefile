@@ -1,4 +1,4 @@
-.PHONY: up down logs ps test test-ts test-py test-java test-runbooks test-benchmarks test-go benchmark remediate
+.PHONY: up down logs ps test test-ts test-py test-runbooks test-benchmarks test-go benchmark remediate
 
 up:
 	docker compose up --build -d
@@ -12,7 +12,7 @@ ps:
 logs:
 	docker compose logs -f --tail=100
 
-test: test-ts test-py test-java test-runbooks test-benchmarks test-go
+test: test-ts test-py test-runbooks test-benchmarks test-go
 
 test-ts:
 	cd demo-target && npm run typecheck && npm test
@@ -20,9 +20,6 @@ test-ts:
 
 test-py:
 	cd api-suite && uv run --extra dev ruff check . && uv run --extra dev pytest -v
-
-test-java:
-	mvn -f java-contract-tests/pom.xml -B test
 
 test-runbooks:
 	bash -n runbooks/*.sh

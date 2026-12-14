@@ -16,6 +16,9 @@ class _MockTargetState:
     sqli_leak: bool = False
     patch_force_409: bool = False
     idem_force_429: bool = False
+    skip_trace_echo: bool = False
+    skip_idem_conflict: bool = False
+    skip_spec_metadata: bool = False
     balance: int = 250000
     orders: dict[str, dict[str, Any]] = {}
     idem: dict[str, dict[str, Any]] = {}
@@ -61,6 +64,11 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
         def _json(self, code: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8") if payload is not None else b""
             self.send_response(code)
+            if not state.skip_trace_echo:
+                tp = self.headers.get("traceparent", "")
+                parts = tp.split("-")
+                if len(parts) == 4 and len(parts[1]) == 32:
+                    self.send_header("X-Trace-Id", parts[1])
             if payload is not None:
                 self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -74,27 +82,93 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
         def do_GET(self) -> None:
             path = self.path.split("?")[0]
             if path == "/openapi.json":
+                schemas: dict[str, Any] = {
+                    "Order": {
+                        "type": "object",
+                        "required": ["id", "amount_cents", "currency", "status"],
+                        "properties": {
+                            "id": {"type": "string"},
+                            "amount_cents": {"type": "integer"},
+                            "currency": {"type": "string", "enum": ["CAD", "USD", "EUR"]},
+                            "status": {
+                                "type": "string",
+                                "enum": ["PENDING", "APPROVED", "SETTLED", "CANCELLED"],
+                            },
+                        },
+                    }
+                }
+                paths: dict[str, Any] = {
+                    "/api/health": {"get": {"responses": {"200": {"description": "ok"}}}}
+                }
+                if not state.skip_spec_metadata:
+                    schemas["Transfer"] = {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "amount_cents": {"type": "integer"},
+                            "idempotency_key": {"type": "string", "nullable": True},
+                        },
+                    }
+                    paths["/api/orders"] = {
+                        "post": {
+                            "responses": {
+                                "201": {
+                                    "description": "Created",
+                                    "links": {
+                                        "GetCreatedOrder": {
+                                            "operationId": "getOrder",
+                                            "parameters": {"order_id": "$response.body#/id"},
+                                        },
+                                        "PatchCreatedOrder": {
+                                            "operationId": "patchOrder",
+                                            "parameters": {"order_id": "$response.body#/id"},
+                                        },
+                                        "DeleteCreatedOrder": {
+                                            "operationId": "deleteOrder",
+                                            "parameters": {"order_id": "$response.body#/id"},
+                                        },
+                                    },
+                                },
+                                "401": {"description": "Unauthorized"},
+                            }
+                        }
+                    }
+                    paths["/api/orders/{order_id}"] = {
+                        "parameters": [
+                            {"name": "order_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                        ],
+                        "get": {
+                            "operationId": "getOrder",
+                            "responses": {
+                                "200": {"description": "OK"},
+                                "401": {"description": "Unauthorized"},
+                                "403": {"description": "Forbidden"},
+                                "404": {"description": "Not Found"},
+                            },
+                        },
+                        "patch": {
+                            "operationId": "patchOrder",
+                            "responses": {
+                                "200": {"description": "OK"},
+                                "401": {"description": "Unauthorized"},
+                                "403": {"description": "Forbidden"},
+                                "404": {"description": "Not Found"},
+                                "409": {"description": "Conflict"},
+                            },
+                        },
+                        "delete": {
+                            "operationId": "deleteOrder",
+                            "responses": {
+                                "204": {"description": "No Content"},
+                                "401": {"description": "Unauthorized"},
+                            },
+                        },
+                    }
                 spec = {
                     "openapi": "3.0.3",
                     "info": {"title": "Mock", "version": "1.0.0"},
-                    "components": {
-                        "schemas": {
-                            "Order": {
-                                "type": "object",
-                                "required": ["id", "amount_cents", "currency", "status"],
-                                "properties": {
-                                    "id": {"type": "string"},
-                                    "amount_cents": {"type": "integer"},
-                                    "currency": {"type": "string", "enum": ["CAD", "USD", "EUR"]},
-                                    "status": {
-                                        "type": "string",
-                                        "enum": ["PENDING", "APPROVED", "SETTLED", "CANCELLED"],
-                                    },
-                                },
-                            }
-                        }
-                    },
-                    "paths": {"/api/health": {"get": {"responses": {"200": {"description": "ok"}}}}},
+                    "components": {"schemas": schemas},
+                    "paths": paths,
                 }
                 self._json(200, spec)
                 return
@@ -195,7 +269,11 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                 amt = int(data.get("amount_cents", 0))
                 with lock:
                     if idem_key and idem_key in state.idem:
-                        self._json(200, state.idem[idem_key])
+                        recorded = state.idem[idem_key]
+                        if not state.skip_idem_conflict and recorded["amount_cents"] != amt:
+                            self._json(409, {"error": "idempotency_conflict", "message": "payload mismatch"})
+                            return
+                        self._json(200, recorded["tx"])
                         return
                     state.balance -= amt
                     tx = {
@@ -204,7 +282,7 @@ def _start_mock_target(state: _MockTargetState) -> tuple[ThreadingHTTPServer, in
                         "balance_after_cents": state.balance,
                     }
                     if idem_key:
-                        state.idem[idem_key] = tx
+                        state.idem[idem_key] = {"amount_cents": amt, "tx": tx}
                 self._json(201, tx)
                 return
             self._json(404, {"error": "not_found", "message": "not found"})
@@ -308,3 +386,42 @@ def test_idor_404_accepted_and_sqli_leak_and_concurrency_failures() -> None:
         asyncio.run(_run_cases())
     finally:
         server.shutdown()
+
+
+def test_migrated_contract_checks_traceparent_idem_conflict_and_spec_metadata() -> None:
+    import httpx
+
+    from ghostuser_api.concurrency_checks import run_concurrency_checks
+    from ghostuser_api.schema_fuzzer import run_schema_and_stateful_checks
+    from ghostuser_api.security_checks import run_security_checks
+    from ghostuser_api.tracing import parse_or_create_trace_context
+
+    state = _MockTargetState()
+    state.skip_trace_echo = True
+    state.skip_idem_conflict = True
+    state.skip_spec_metadata = True
+    server, port = _start_mock_target(state)
+    base_url = f"http://127.0.0.1:{port}"
+    trace_ctx = parse_or_create_trace_context()
+
+    async def _run_cases() -> None:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            sec_steps, sec_defects = await run_security_checks(client, base_url, "tok-alice", trace_ctx)
+            assert any(s.step_name == "traceparent_header_propagation" and s.status == "failed" for s in sec_steps)
+            assert any(d.code == "CONTRACT_TRACEPARENT_PROPAGATION" for d in sec_defects)
+
+            conc_steps, conc_defects = await run_concurrency_checks(client, base_url, "tok-alice", trace_ctx)
+            assert any(s.step_name == "idempotency_key_conflict_409" and s.status == "failed" for s in conc_steps)
+            assert any(d.code == "IDEMPOTENCY_CONFLICT_NOT_ENFORCED" for d in conc_defects)
+
+            schema_steps, schema_defects, _ = await run_schema_and_stateful_checks(
+                client, base_url, "tok-alice", trace_ctx
+            )
+            assert any(s.step_name == "openapi_spec_metadata_contract" and s.status == "failed" for s in schema_steps)
+            assert any(d.code == "SCHEMA_OPENAPI_METADATA_CONTRACT" for d in schema_defects)
+
+    try:
+        asyncio.run(_run_cases())
+    finally:
+        server.shutdown()
+

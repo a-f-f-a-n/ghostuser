@@ -71,6 +71,43 @@ async def run_security_checks(
             )
         )
 
+    echoed_trace_id = unauth_orders.headers.get("x-trace-id", "").strip()
+    ok_trace = echoed_trace_id == trace_ctx.trace_id
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="traceparent_header_propagation",
+            status="passed" if ok_trace else "failed",
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            endpoint=prof.routes.api_orders,
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail=f"X-Trace-Id={echoed_trace_id or '<missing>'}",
+        )
+    )
+    if not ok_trace:
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="reliability",
+                severity="medium",
+                code="CONTRACT_TRACEPARENT_PROPAGATION",
+                title="W3C traceparent trace ID not echoed in X-Trace-Id response header",
+                description=(
+                    f"Expected X-Trace-Id header '{trace_ctx.trace_id}' on GET {prof.routes.api_orders}, "
+                    f"got '{echoed_trace_id or '<missing>'}'."
+                ),
+                endpoint=prof.routes.api_orders,
+                stack_trace=f"TraceHeaderMismatch: expected={trace_ctx.trace_id} actual={echoed_trace_id}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro(
+                    "GET", f"{target_url}{prof.routes.api_orders}", headers={"traceparent": trace_ctx.traceparent}
+                ),
+                evidence={"expectedTraceId": trace_ctx.trace_id, "actualTraceId": echoed_trace_id},
+            )
+        )
+
     # 2. Cross-tenant IDOR 403/404 enforcement
     t1 = time.monotonic()
     idor_id = prof.idor.cross_tenant_order_id

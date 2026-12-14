@@ -186,6 +186,57 @@ async def run_concurrency_checks(
                     detail=f"4 parallel replays mapped to single transfer ({deducted}c)",
                 )
             )
+            t_conflict = time.monotonic()
+            conflict_payload = {**tx_payload, "amount_cents": tx_payload["amount_cents"] + 499}
+            conflict_resp = await client.post(
+                f"{target_url}{prof.routes.api_transfers}", json=conflict_payload, headers=idem_headers
+            )
+            ok_conflict = conflict_resp.status_code == 409
+            steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="idempotency_key_conflict_409",
+                    status="passed" if ok_conflict else "failed",
+                    duration_ms=int((time.monotonic() - t_conflict) * 1000),
+                    endpoint=prof.routes.api_transfers,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=f"mismatched payload status={conflict_resp.status_code}",
+                )
+            )
+            if not ok_conflict:
+                defects.append(
+                    DefectFinding(
+                        persona="api-fuzzer",
+                        category="idempotency",
+                        severity="high",
+                        code="IDEMPOTENCY_CONFLICT_NOT_ENFORCED",
+                        title=(
+                            f"Reusing Idempotency-Key with mismatched payload did not return 409 "
+                            f"on {prof.routes.api_transfers}"
+                        ),
+                        description=(
+                            f"Expected HTTP 409 Conflict when reusing Idempotency-Key '{idem_key}' with "
+                            f"amount_cents={conflict_payload['amount_cents']}, got HTTP {conflict_resp.status_code}."
+                        ),
+                        endpoint=prof.routes.api_transfers,
+                        stack_trace=f"IdempotencyConflictViolation: expected 409, got {conflict_resp.status_code}",
+                        trace_id=trace_ctx.trace_id,
+                        traceparent=trace_ctx.traceparent,
+                        repro_curl=build_curl_repro(
+                            "POST",
+                            f"{target_url}{prof.routes.api_transfers}",
+                            headers=idem_headers,
+                            body=conflict_payload,
+                        ),
+                        evidence={
+                            "expectedStatus": 409,
+                            "actualStatus": conflict_resp.status_code,
+                            "originalAmountCents": tx_payload["amount_cents"],
+                            "conflictAmountCents": conflict_payload["amount_cents"],
+                        },
+                    )
+                )
 
     # 2. Parallel non-idempotent transfer race condition check (double-spend / lost update)
     t1 = time.monotonic()

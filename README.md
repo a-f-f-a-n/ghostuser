@@ -2,7 +2,7 @@
 
 **GhostUser** is an autonomous **Chaos Persona QA**, **OpenAPI contract/security fuzzing**, **CI/CD PR-gating**, and **Dockerized synthetic SRE canary** platform.
 
-Instead of brittle selector click-scripts, GhostUser launches autonomous behavioral **User Personas** (emulating packet loss, offline/online drops, keyboard-only navigation, Unicode/Canadian DST edge cases, multi-tab race conditions, and Core Web Vitals regressions) alongside stateful **Schemathesis OpenAPI fuzzers** and **Java JUnit 5 contract tests**, stitching browser failures directly to backend OpenTelemetry traces via W3C `traceparent` headers.
+Instead of brittle selector click-scripts, GhostUser launches autonomous behavioral **User Personas** (emulating packet loss, offline/online drops, keyboard-only navigation, Unicode/Canadian DST edge cases, multi-tab race conditions, and Core Web Vitals regressions) alongside stateful **Schemathesis OpenAPI fuzzers** and deterministic contract checks in **Python**, stitching browser failures directly to backend OpenTelemetry traces via W3C `traceparent` headers.
 
 ---
 
@@ -17,7 +17,6 @@ flowchart LR
     CP --> API["Python Schemathesis Fuzzer<br/>(:8092 · Security · Concurrency)"]
     PR -- "W3C traceparent" --> TGT["NorthStar Ledger Demo Target<br/>(:3000 · Chaos Switchboard)"]
     API -- "W3C traceparent" --> TGT
-    JAVA["Java 21 JUnit 5 Contract Suite"] -- "W3C traceparent" --> TGT
     CP -- "OTLP HTTP" --> OTEL["OpenTelemetry Collector<br/>(:4317 / :4318)"]
     PR -- "OTLP HTTP" --> OTEL
     TGT -- "OTLP HTTP" --> OTEL
@@ -38,8 +37,7 @@ flowchart LR
 | --- | --- | --- |
 | [`demo-target/`](demo-target/) | TypeScript + Express + OpenAPI 3.0.3 + OTel | **NorthStar Ledger** multi-tenant web + REST API target with 9 runtime toggleable chaos flags |
 | [`personas/`](personas/) | TypeScript + Playwright `1.65.2` + `@axe-core/playwright` | 5 autonomous behavioral chaos personas capturing `.zip` traces, `.har` logs, console JSON, and annotated screenshots |
-| [`api-suite/`](api-suite/) | Python 3.13 + `uv` + `schemathesis` 4.x + `httpx` | Stateful OpenAPI property-based fuzzing + `401/403/429` security + parallel `Idempotency-Key` & race checks |
-| [`java-contract-tests/`](java-contract-tests/) | Java 21 + Maven + JUnit 5 | Strict OpenAPI type/enum, W3C `traceparent`, IDOR, optimistic lock (`409`), and idempotency contract verification |
+| [`api-suite/`](api-suite/) | Python 3.13 + `uv` + `schemathesis` 4.x + `httpx` | Stateful OpenAPI property-based fuzzing + OpenAPI metadata/`traceparent` contract checks + `401/403/429` security + parallel `Idempotency-Key` (`409` conflict) & race checks |
 | [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`) with SHA-256 fingerprinting, fail-closed property-tested gate validation, and live triage UI |
 | [`canary/`](canary/) | Go `ghostuser canary` | Scheduled synthetic SRE canary daemon triggering 60s probes and HMAC-SHA256 webhook alerts |
 | [`runbooks/`](runbooks/) | Bash + Python | Diagnostics capture, HMAC-SHA256 signed alerts, stateful remediation circuit breaker, container restart/rollback, and recovery verification |
@@ -145,7 +143,6 @@ Runs all unit, property, lint & contract test suites:
 - `demo-target`: `npm run typecheck && npm test`
 - `personas`: `npm run typecheck && npm test`
 - `api-suite`: `uv run --extra dev ruff check . && uv run --extra dev pytest -v`
-- `java-contract-tests`: `mvn -f java-contract-tests/pom.xml -B test` (also accepts `GHOSTUSER_TARGET_URL=http://localhost:3000`)
 - `runbooks`: `bash -n runbooks/*.sh && uv run --project api-suite --extra dev pytest -v runbooks/tests`
 - `benchmarks`: `uv run --project api-suite --extra dev ruff check benchmarks/ runbooks/ && uv run --project api-suite --extra dev pytest -v benchmarks/tests`
 - `control-plane`: `npm run css && templ generate && go vet ./... && go test -race ./...`

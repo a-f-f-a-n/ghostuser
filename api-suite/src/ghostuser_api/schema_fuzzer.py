@@ -154,6 +154,33 @@ def _validate_order_against_openapi(order_obj: Any, spec: dict[str, Any]) -> str
         return f"{exc.message} (path={list(exc.path)})"
 
 
+def _validate_openapi_spec_metadata(spec: dict[str, Any], prof: TargetProfile) -> list[str]:
+    issues: list[str] = []
+    version = str(spec.get("openapi", ""))
+    if not version.startswith("3.0."):
+        issues.append(f"openapi version must start with 3.0., got {version!r}")
+
+    paths = spec.get("paths") or {}
+    orders_post = (paths.get(prof.routes.api_orders) or {}).get("post") or {}
+    links = ((orders_post.get("responses") or {}).get("201") or {}).get("links") or {}
+    for link_name in ("GetCreatedOrder", "PatchCreatedOrder", "DeleteCreatedOrder"):
+        if link_name not in links:
+            issues.append(f"missing 201 OpenAPI link {link_name} on POST {prof.routes.api_orders}")
+
+    schemas = (spec.get("components") or {}).get("schemas") or {}
+    order_required = set((schemas.get("Order") or {}).get("required") or [])
+    for field in ("id", "amount_cents", "currency", "status"):
+        if field not in order_required:
+            issues.append(f"Order.required missing {field!r}")
+
+    transfer_props = (schemas.get("Transfer") or {}).get("properties") or {}
+    idem_prop = transfer_props.get("idempotency_key")
+    if not isinstance(idem_prop, dict) or idem_prop.get("nullable") is not True:
+        issues.append("Transfer.properties.idempotency_key must have nullable: true")
+
+    return issues
+
+
 async def run_schema_and_stateful_checks(
     client: httpx.AsyncClient,
     target_url: str,
@@ -178,6 +205,38 @@ async def run_schema_and_stateful_checks(
     )
     spec_resp.raise_for_status()
     spec = spec_resp.json()
+
+    metadata_issues = _validate_openapi_spec_metadata(spec, prof)
+    steps.append(
+        StepResult(
+            persona="api-fuzzer",
+            step_name="openapi_spec_metadata_contract",
+            status="failed" if metadata_issues else "passed",
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            endpoint=prof.routes.openapi,
+            trace_id=trace_ctx.trace_id,
+            traceparent=trace_ctx.traceparent,
+            detail="OpenAPI 3.0.3 metadata valid" if not metadata_issues else "; ".join(metadata_issues),
+        )
+    )
+    if metadata_issues:
+        schema_drift_count += 1
+        defects.append(
+            DefectFinding(
+                persona="api-fuzzer",
+                category="schema_drift",
+                severity="high",
+                code="SCHEMA_OPENAPI_METADATA_CONTRACT",
+                title="OpenAPI specification metadata contract violated",
+                description="; ".join(metadata_issues),
+                endpoint=prof.routes.openapi,
+                stack_trace=f"OpenApiMetadataContractError: {'; '.join(metadata_issues)}",
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.openapi}"),
+                evidence={"issues": metadata_issues},
+            )
+        )
 
     created_id: str | None = None
     initial_version: int | None = None

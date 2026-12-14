@@ -71,7 +71,7 @@ func Layout(title string, jaegerURL string) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</main><footer class=\"border-t border-slate-200 bg-white py-4 text-xs text-slate-500\"><div class=\"mx-auto flex max-w-7xl items-center justify-between px-4 sm:px-6\"><span>GhostUser Platform — TypeScript Playwright + Python Schemathesis + Java JUnit 5 + Go Control Plane</span> <span class=\"font-mono\">SSE /events active</span></div></footer></body></html>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 6, "</main><footer class=\"border-t border-slate-200 bg-white py-4 text-xs text-slate-500\"><div class=\"mx-auto flex max-w-7xl items-center justify-between px-4 sm:px-6\"><span>GhostUser Platform — TypeScript Playwright + Python Schemathesis + Go Control Plane</span> <span class=\"font-mono\">SSE /events active</span></div></footer></body></html>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
