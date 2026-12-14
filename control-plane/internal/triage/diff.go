@@ -112,7 +112,43 @@ func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.Baselin
 	return baselines
 }
 
+func isValidNonNegativeFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func validateBaselineMetric(b models.BaselineMetric) (bool, string) {
+	if !isValidNonNegativeFloat(b.P95LatencyMs) {
+		return false, fmt.Sprintf("invalid p95_latency_ms (%v)", b.P95LatencyMs)
+	}
+	if !isValidNonNegativeFloat(b.LCPMs) {
+		return false, fmt.Sprintf("invalid lcp_ms (%v)", b.LCPMs)
+	}
+	if !isValidNonNegativeFloat(b.CLS) {
+		return false, fmt.Sprintf("invalid cls (%v)", b.CLS)
+	}
+	if !isValidNonNegativeFloat(b.INPMs) {
+		return false, fmt.Sprintf("invalid inp_ms (%v)", b.INPMs)
+	}
+	if b.ConsoleErrors < 0 {
+		return false, fmt.Sprintf("invalid negative console_errors (%d)", b.ConsoleErrors)
+	}
+	if b.A11yCriticalHigh < 0 {
+		return false, fmt.Sprintf("invalid negative a11y_critical_high (%d)", b.A11yCriticalHigh)
+	}
+	if b.SchemaDriftCount < 0 {
+		return false, fmt.Sprintf("invalid negative schema_drift_count (%d)", b.SchemaDriftCount)
+	}
+	return true, ""
+}
+
 func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) models.GateReport {
+	if run == nil {
+		return models.GateReport{
+			Passed:  false,
+			Reasons: []string{"run record is nil"},
+		}
+	}
+
 	baseByKey := make(map[string]models.BaselineMetric, len(baselines))
 	knownFPs := make(map[string]bool)
 	for _, b := range baselines {
@@ -127,6 +163,16 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		Reasons: make([]string, 0),
 	}
 	diffs := make([]models.MetricDiff, 0, len(run.PersonaResults)*3+1)
+
+	if len(run.PersonaResults) == 0 && run.APIResult == nil {
+		report.Passed = false
+		report.Reasons = append(report.Reasons, "no persona or API suite results present in run")
+	}
+
+	if run.SchemaDrift < 0 {
+		report.Passed = false
+		report.Reasons = append(report.Reasons, fmt.Sprintf("invalid negative schema_drift count (%d)", run.SchemaDrift))
+	}
 
 	// 1. Evaluate defects (new functional/API/security/a11y/schema drift)
 	for i := range run.Defects {
@@ -178,6 +224,10 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		}
 	}
 	if run.APIResult != nil {
+		if run.APIResult.SchemaDriftCount < 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("api-fuzzer reported invalid negative schema_drift_count (%d)", run.APIResult.SchemaDriftCount))
+		}
 		hasFailedStep := false
 		for _, st := range run.APIResult.Steps {
 			if st.Status == "failed" {
@@ -194,29 +244,59 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 	// 2. Compare per-persona p95 latency and Core Web Vitals against baseline (>25% regression)
 	for _, pr := range run.PersonaResults {
 		subject := "persona:" + pr.Persona
-		curP95 := ComputeP95Ms(pr.Steps)
 		base, hasBase := baseByKey[subject]
-
-		if hasBase && base.P95LatencyMs > 0 {
-			deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
-			regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
-			diffs = append(diffs, models.MetricDiff{
-				Subject:       subject,
-				Metric:        "p95_latency_ms",
-				BaselineValue: base.P95LatencyMs,
-				CurrentValue:  curP95,
-				DeltaPercent:  math.Round(deltaPct*10) / 10,
-				ThresholdRule: "<= +25% (and >200ms delta)",
-				Regressed:     regressed,
-			})
-			if regressed {
+		if hasBase {
+			if ok, reason := validateBaselineMetric(base); !ok {
 				report.Passed = false
-				report.Reasons = append(report.Reasons,
-					fmt.Sprintf("%s p95 latency regressed %.1f%% (%.0fms -> %.0fms)", pr.Persona, deltaPct, base.P95LatencyMs, curP95))
+				report.Reasons = append(report.Reasons, fmt.Sprintf("%s has invalid baseline metric: %s", subject, reason))
+				hasBase = false
+				base = models.BaselineMetric{}
 			}
 		}
 
-		if pr.Vitals.LCPMs > 0 || (hasBase && base.LCPMs > 0) {
+		if pr.ConsoleErrors < 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported invalid negative console_errors (%d)", pr.Persona, pr.ConsoleErrors))
+		}
+
+		hasInvalidStepDuration := false
+		for _, st := range pr.Steps {
+			if st.DurationMs < 0 {
+				hasInvalidStepDuration = true
+				report.Passed = false
+				report.Reasons = append(report.Reasons,
+					fmt.Sprintf("%s step %q reported invalid negative duration (%dms)", pr.Persona, st.StepName, st.DurationMs))
+			}
+		}
+
+		if !hasInvalidStepDuration {
+			curP95 := ComputeP95Ms(pr.Steps)
+			if hasBase && base.P95LatencyMs > 0 {
+				deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
+				regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+				diffs = append(diffs, models.MetricDiff{
+					Subject:       subject,
+					Metric:        "p95_latency_ms",
+					BaselineValue: base.P95LatencyMs,
+					CurrentValue:  curP95,
+					DeltaPercent:  math.Round(deltaPct*10) / 10,
+					ThresholdRule: "<= +25% (and >200ms delta)",
+					Regressed:     regressed,
+				})
+				if regressed {
+					report.Passed = false
+					report.Reasons = append(report.Reasons,
+						fmt.Sprintf("%s p95 latency regressed %.1f%% (%.0fms -> %.0fms)", pr.Persona, deltaPct, base.P95LatencyMs, curP95))
+				}
+			}
+		}
+
+		lcpValid := isValidNonNegativeFloat(pr.Vitals.LCPMs)
+		if !lcpValid {
+			report.Passed = false
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("%s reported invalid non-finite or negative LCP (%v)", pr.Persona, pr.Vitals.LCPMs))
+		} else if pr.Vitals.LCPMs > 0 || (hasBase && base.LCPMs > 0) {
 			deltaPct := 0.0
 			regressed := pr.Vitals.LCPMs > 2500
 			if hasBase && base.LCPMs > 0 {
@@ -241,7 +321,12 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 			}
 		}
 
-		if pr.Vitals.CLS > 0 || (hasBase && base.CLS > 0) {
+		clsValid := isValidNonNegativeFloat(pr.Vitals.CLS)
+		if !clsValid {
+			report.Passed = false
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("%s reported invalid non-finite or negative CLS (%v)", pr.Persona, pr.Vitals.CLS))
+		} else if pr.Vitals.CLS > 0 || (hasBase && base.CLS > 0) {
 			deltaPct := 0.0
 			regressed := pr.Vitals.CLS > 0.10
 			if hasBase {
@@ -275,7 +360,12 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 			}
 		}
 
-		if pr.Vitals.INPMs > 200 {
+		inpValid := isValidNonNegativeFloat(pr.Vitals.INPMs)
+		if !inpValid {
+			report.Passed = false
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("%s reported invalid non-finite or negative INP (%v)", pr.Persona, pr.Vitals.INPMs))
+		} else if pr.Vitals.INPMs > 200 {
 			deltaPct := 100.0
 			if hasBase && base.INPMs > 0 {
 				deltaPct = ((pr.Vitals.INPMs - base.INPMs) / base.INPMs) * 100
@@ -294,7 +384,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 				fmt.Sprintf("%s INP regressed (baseline=%.0fms current=%.0fms)", pr.Persona, base.INPMs, pr.Vitals.INPMs))
 		}
 
-		if (hasBase && pr.ConsoleErrors > base.ConsoleErrors) || (!hasBase && pr.ConsoleErrors > 0) {
+		if pr.ConsoleErrors >= 0 && ((hasBase && pr.ConsoleErrors > base.ConsoleErrors) || (!hasBase && pr.ConsoleErrors > 0)) {
 			deltaPct := 100.0
 			if hasBase && base.ConsoleErrors > 0 {
 				deltaPct = ((float64(pr.ConsoleErrors) - float64(base.ConsoleErrors)) / float64(base.ConsoleErrors)) * 100
@@ -316,23 +406,45 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 
 	if run.APIResult != nil {
 		subject := "suite:api-fuzzer"
-		curP95 := ComputeEndpointP95Ms(run.APIResult.Steps)
-		if base, hasBase := baseByKey[subject]; hasBase && base.P95LatencyMs > 0 {
-			deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
-			regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
-			diffs = append(diffs, models.MetricDiff{
-				Subject:       subject,
-				Metric:        "p95_latency_ms",
-				BaselineValue: base.P95LatencyMs,
-				CurrentValue:  curP95,
-				DeltaPercent:  math.Round(deltaPct*10) / 10,
-				ThresholdRule: "<= +25% (and >200ms delta)",
-				Regressed:     regressed,
-			})
-			if regressed {
+		base, hasBase := baseByKey[subject]
+		if hasBase {
+			if ok, reason := validateBaselineMetric(base); !ok {
+				report.Passed = false
+				report.Reasons = append(report.Reasons, fmt.Sprintf("%s has invalid baseline metric: %s", subject, reason))
+				hasBase = false
+				base = models.BaselineMetric{}
+			}
+		}
+
+		hasInvalidAPIStepDuration := false
+		for _, st := range run.APIResult.Steps {
+			if st.DurationMs < 0 {
+				hasInvalidAPIStepDuration = true
 				report.Passed = false
 				report.Reasons = append(report.Reasons,
-					fmt.Sprintf("api-fuzzer p95 latency regressed %.1f%% (%.0fms -> %.0fms)", deltaPct, base.P95LatencyMs, curP95))
+					fmt.Sprintf("api-fuzzer step %q reported invalid negative duration (%dms)", st.StepName, st.DurationMs))
+			}
+		}
+
+		if !hasInvalidAPIStepDuration {
+			curP95 := ComputeEndpointP95Ms(run.APIResult.Steps)
+			if hasBase && base.P95LatencyMs > 0 {
+				deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
+				regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+				diffs = append(diffs, models.MetricDiff{
+					Subject:       subject,
+					Metric:        "p95_latency_ms",
+					BaselineValue: base.P95LatencyMs,
+					CurrentValue:  curP95,
+					DeltaPercent:  math.Round(deltaPct*10) / 10,
+					ThresholdRule: "<= +25% (and >200ms delta)",
+					Regressed:     regressed,
+				})
+				if regressed {
+					report.Passed = false
+					report.Reasons = append(report.Reasons,
+						fmt.Sprintf("api-fuzzer p95 latency regressed %.1f%% (%.0fms -> %.0fms)", deltaPct, base.P95LatencyMs, curP95))
+				}
 			}
 		}
 	}
