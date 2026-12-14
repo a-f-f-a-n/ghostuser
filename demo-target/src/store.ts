@@ -51,7 +51,9 @@ interface IdempotencyEntry {
 }
 
 const users = new Map<string, UserAccount>();
+const usersByEmail = new Map<string, UserAccount>();
 const orders = new Map<string, Order>();
+const ordersByTenant = new Map<string, Order[]>();
 const transfers = new Map<string, Transfer>();
 const idempotencyCache = new Map<string, IdempotencyEntry>();
 const inFlightIdempotency = new Map<string, { payloadKey: string; promise: Promise<CreateTransferResult> }>();
@@ -64,16 +66,75 @@ const SEEDED_ORDER_IDS = new Set(['ord-acme-1', 'ord-acme-2', 'ord-globex-1']);
 let orderSeq = 100;
 let transferSeq = 100;
 
+function compareOrderId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function upsertTenantOrderIndex(order: Order): void {
+  let list = ordersByTenant.get(order.tenant_id);
+  if (!list) {
+    ordersByTenant.set(order.tenant_id, [order]);
+    return;
+  }
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareOrderId(list[mid].id, order.id) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < list.length && list[lo].id === order.id) {
+    list[lo] = order;
+  } else {
+    list.splice(lo, 0, order);
+  }
+}
+
+function removeTenantOrderIndex(order: Order): void {
+  const list = ordersByTenant.get(order.tenant_id);
+  if (!list) return;
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const cmp = compareOrderId(list[mid].id, order.id);
+    if (cmp === 0) {
+      list.splice(mid, 1);
+      return;
+    }
+    if (cmp < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+}
+
+function setOrder(order: Order): void {
+  orders.set(order.id, order);
+  upsertTenantOrderIndex(order);
+}
+
+function addUser(user: UserAccount): void {
+  users.set(user.id, user);
+  usersByEmail.set(user.email.toLowerCase(), user);
+}
+
 export function seedStore(): void {
   users.clear();
+  usersByEmail.clear();
   orders.clear();
+  ordersByTenant.clear();
   transfers.clear();
   idempotencyCache.clear();
   inFlightIdempotency.clear();
   orderSeq = 100;
   transferSeq = 100;
 
-  users.set('user-alice', {
+  addUser({
     id: 'user-alice',
     email: 'alice@acme.test',
     password: 'Password123!',
@@ -82,7 +143,7 @@ export function seedStore(): void {
     balanceCents: 250000,
   });
 
-  users.set('user-bob', {
+  addUser({
     id: 'user-bob',
     email: 'bob@globex.test',
     password: 'Password123!',
@@ -92,7 +153,7 @@ export function seedStore(): void {
   });
 
   const now = '2026-12-01T10:00:00.000Z';
-  orders.set('ord-acme-1', {
+  setOrder({
     id: 'ord-acme-1',
     tenant_id: 'acme',
     title: 'Toronto Cloud Settlement',
@@ -106,7 +167,7 @@ export function seedStore(): void {
     updated_at: now,
   });
 
-  orders.set('ord-acme-2', {
+  setOrder({
     id: 'ord-acme-2',
     tenant_id: 'acme',
     title: 'Montreal Vendor Invoice',
@@ -120,7 +181,7 @@ export function seedStore(): void {
     updated_at: now,
   });
 
-  orders.set('ord-globex-1', {
+  setOrder({
     id: 'ord-globex-1',
     tenant_id: 'globex',
     title: 'Globex Confidential Payroll Run',
@@ -138,13 +199,7 @@ export function seedStore(): void {
 seedStore();
 
 export function findUserByEmail(email: string): UserAccount | undefined {
-  const lower = email.toLowerCase();
-  for (const user of users.values()) {
-    if (user.email.toLowerCase() === lower) {
-      return user;
-    }
-  }
-  return undefined;
+  return usersByEmail.get(email.toLowerCase());
 }
 
 export function findUserById(id: string): UserAccount | undefined {
@@ -157,17 +212,23 @@ export function listOrdersForTenant(
 ): { items: Order[]; total: number; limit: number; offset: number } {
   const limit = opts.limit ?? 20;
   const offset = opts.offset ?? 0;
+  const tenantOrders = ordersByTenant.get(tenantId) ?? [];
+  if (!opts.status && !opts.q) {
+    return {
+      items: tenantOrders.slice(offset, offset + limit),
+      total: tenantOrders.length,
+      limit,
+      offset,
+    };
+  }
   const qLower = opts.q ? opts.q.toLowerCase() : '';
-  const all: Order[] = [];
-  for (const o of orders.values()) {
-    if (o.tenant_id !== tenantId) continue;
+  const filtered: Order[] = [];
+  for (const o of tenantOrders) {
     if (opts.status && o.status !== opts.status) continue;
     if (qLower && !o.title.toLowerCase().includes(qLower) && !o.notes.toLowerCase().includes(qLower)) continue;
-    all.push(o);
+    filtered.push(o);
   }
-  all.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const items = all.slice(offset, offset + limit);
-  return { items, total: all.length, limit, offset };
+  return { items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset };
 }
 
 export function getOrderById(id: string, tenantId: string): { order?: Order; forbidden: boolean } {
@@ -233,14 +294,15 @@ export function createOrder(
     updated_at: now,
   };
   if (orders.size >= MAX_STORED_ORDERS) {
-    for (const k of orders.keys()) {
+    for (const [k, evicted] of orders.entries()) {
       if (!SEEDED_ORDER_IDS.has(k)) {
         orders.delete(k);
+        removeTenantOrderIndex(evicted);
         break;
       }
     }
   }
-  orders.set(order.id, order);
+  setOrder(order);
   return order;
 }
 
@@ -276,7 +338,7 @@ export async function updateOrder(
       version: snapshot.version + 1,
       updated_at: new Date().toISOString(),
     };
-    orders.set(id, updated);
+    setOrder(updated);
     return { status: 'ok', order: updated };
   }
 
@@ -293,7 +355,7 @@ export async function updateOrder(
     version: existing.version + 1,
     updated_at: new Date().toISOString(),
   };
-  orders.set(id, updated);
+  setOrder(updated);
   return { status: 'ok', order: updated };
 }
 
@@ -305,6 +367,7 @@ export function deleteOrder(id: string, tenantId: string): 'ok' | 'not_found' | 
     return 'forbidden';
   }
   orders.delete(id);
+  removeTenantOrderIndex(existing);
   return 'ok';
 }
 
