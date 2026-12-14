@@ -127,6 +127,14 @@ jobs:
             exit 1
           fi
 
+          BASELINE_FILE="./baselines/main-baseline.json"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            echo "Fetching base branch ${GITHUB_BASE_REF} baseline..."
+            git fetch --no-tags --depth=1 origin "${GITHUB_BASE_REF}"
+            BASELINE_FILE="./ghostuser-artifacts/base-main-baseline.json"
+            git show "origin/${GITHUB_BASE_REF}:baselines/main-baseline.json" > "${BASELINE_FILE}"
+          fi
+
           set +e
           node personas/dist/index.js run \
             --target http://127.0.0.1:3000 \
@@ -147,7 +155,7 @@ jobs:
             ./ghostuser-gate gate \
               --personas-report ./ghostuser-artifacts/personas-report.json \
               --api-report ./ghostuser-artifacts/api-report.json \
-              --baseline ./baselines/main-baseline.json \
+              --baseline "${BASELINE_FILE}" \
               --branch "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-pr}}" \
               --target http://127.0.0.1:3000 \
               --markdown-out ./ghostuser-artifacts/triage-report.md \

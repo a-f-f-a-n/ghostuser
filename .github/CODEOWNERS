@@ -1,0 +1,5 @@
+# Protect the regression yardstick, gate logic, and CI workflow from unreviewed PR edits.
+/baselines/ @a-f-f-a-n
+/.github/workflows/ @a-f-f-a-n
+/control-plane/internal/triage/ @a-f-f-a-n
+/control-plane/cmd/ghostuser/ @a-f-f-a-n
