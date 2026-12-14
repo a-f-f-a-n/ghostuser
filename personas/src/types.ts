@@ -46,6 +46,7 @@ export interface BrowserActionEntry {
 }
 
 export interface ExpectedDefectSummary {
+  code?: string;
   persona: string;
   category: DefectFinding['category'];
   severity: Severity;
@@ -128,6 +129,7 @@ export interface StepResult {
 }
 
 export interface DefectFinding {
+  code?: string;
   persona: string;
   category:
     | 'functional'
@@ -145,6 +147,7 @@ export interface DefectFinding {
   endpoint: string;
   selector: string;
   stack_trace: string;
+  evidence?: Record<string, unknown>;
   trace_id: string;
   traceparent: string;
   repro_curl: string;

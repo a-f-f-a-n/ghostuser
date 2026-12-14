@@ -97,14 +97,21 @@ export async function runVisualStabilityPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'VISUAL_HORIZONTAL_OVERFLOW',
           persona: 'visual-stability',
           category: 'visual_stability',
           severity: 'high',
-          title: `Horizontal layout overflow (${overflowPx}px) at ${vp.width}px width`,
+          title: 'Horizontal layout overflow detected',
           description: `documentElement.scrollWidth exceeded clientWidth by ${overflowPx}px on ${profile.routes.dashboard} at ${vp.width}x${vp.height}.`,
           endpoint: profile.routes.dashboard,
           selector: '#chaos-overflow-box',
           stack_trace: `LayoutOverflow(${vp.width}px): overflowPx=${overflowPx}`,
+          evidence: {
+            overflow_px: overflowPx,
+            viewport_width: vp.width,
+            viewport_height: vp.height,
+            viewport_name: vp.name,
+          },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
@@ -133,14 +140,20 @@ export async function runVisualStabilityPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'VISUAL_BROKEN_IMAGE',
           persona: 'visual-stability',
           category: 'visual_stability',
           severity: 'high',
-          title: `Broken image / 404 asset detected: ${brokenImages[0]}`,
+          title: 'Broken image / 404 asset detected',
           description: `Found ${brokenImages.length} broken image(s) with naturalWidth === 0: ${brokenImages.join(', ')}`,
           endpoint: profile.routes.dashboard,
           selector: imgSel,
           stack_trace: `BrokenAssetError: ${brokenImages.join(', ')}`,
+          evidence: {
+            broken_images: brokenImages,
+            count: brokenImages.length,
+            viewport_name: vp.name,
+          },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: brokenUrl }),
@@ -162,14 +175,16 @@ export async function runVisualStabilityPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'VISUAL_CLS_BUDGET_EXCEEDED',
           persona: 'visual-stability',
           category: 'visual_stability',
           severity: 'high',
-          title: `Cumulative Layout Shift (CLS=${vitals.cls}) exceeds 0.10 budget`,
+          title: 'Cumulative Layout Shift exceeds 0.10 budget',
           description: `CLS measured ${vitals.cls} on ${profile.routes.dashboard} (${vp.name}) due to unsized/late-injected DOM elements.`,
           endpoint: profile.routes.dashboard,
           selector: '#chaos-cls-banner',
           stack_trace: `WebVitalsCLSExceeded: cls=${vitals.cls} > 0.10`,
+          evidence: { cls: vitals.cls, budget: 0.1, viewport_name: vp.name },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
@@ -184,14 +199,16 @@ export async function runVisualStabilityPersona(opts: {
 
       if (vitals.lcp_ms > 2500) {
         defects.push({
+          code: 'PERF_LCP_BUDGET_EXCEEDED',
           persona: 'visual-stability',
           category: 'performance',
           severity: 'medium',
-          title: `Largest Contentful Paint (LCP=${vitals.lcp_ms}ms) exceeds 2500ms budget`,
+          title: 'Largest Contentful Paint exceeds 2500ms budget',
           description: `LCP measured ${vitals.lcp_ms}ms on ${profile.routes.dashboard} (${vp.name}).`,
           endpoint: profile.routes.dashboard,
           selector: 'main',
           stack_trace: `WebVitalsLCPExceeded: lcp_ms=${vitals.lcp_ms} > 2500`,
+          evidence: { lcp_ms: vitals.lcp_ms, budget_ms: 2500, viewport_name: vp.name },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
@@ -211,14 +228,16 @@ export async function runVisualStabilityPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'PERF_INP_BUDGET_EXCEEDED',
           persona: 'visual-stability',
           category: 'performance',
           severity: 'high',
-          title: `Interaction to Next Paint (INP=${vitals.inp_ms}ms) exceeds 200ms budget`,
+          title: 'Interaction to Next Paint exceeds 200ms budget',
           description: `INP measured ${vitals.inp_ms}ms on ${profile.routes.dashboard} (${vp.name}).`,
           endpoint: profile.routes.dashboard,
           selector: 'main',
           stack_trace: `WebVitalsINPExceeded: inp_ms=${vitals.inp_ms} > 200`,
+          evidence: { inp_ms: vitals.inp_ms, budget_ms: 200, viewport_name: vp.name },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
@@ -254,6 +273,7 @@ export async function runVisualStabilityPersona(opts: {
       if (bundle.consoleRecords.length > 0) {
         const firstErr = bundle.consoleRecords[0];
         defects.push({
+          code: 'VISUAL_RUNTIME_CONSOLE_ERROR',
           persona: 'visual-stability',
           category: 'visual_stability',
           severity: 'high',
@@ -262,6 +282,7 @@ export async function runVisualStabilityPersona(opts: {
           endpoint: profile.routes.dashboard,
           selector: 'body',
           stack_trace: `BrowserRuntimeError(${firstErr.type}): ${firstErr.text}`,
+          evidence: { count: bundle.consoleRecords.length, first_type: firstErr.type },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),
@@ -277,6 +298,7 @@ export async function runVisualStabilityPersona(opts: {
       if (bundle.failedAssetUrls.length > 0) {
         const firstAsset = bundle.failedAssetUrls[0];
         defects.push({
+          code: 'VISUAL_FAILED_ASSET_REQUEST',
           persona: 'visual-stability',
           category: 'visual_stability',
           severity: 'high',
@@ -285,6 +307,7 @@ export async function runVisualStabilityPersona(opts: {
           endpoint: profile.routes.dashboard,
           selector: 'body',
           stack_trace: `FailedAssetRequest: ${bundle.failedAssetUrls.join(' | ')}`,
+          evidence: { failed_asset_urls: bundle.failedAssetUrls, count: bundle.failedAssetUrls.length },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: firstAsset }),
@@ -324,6 +347,7 @@ export async function runVisualStabilityPersona(opts: {
       detail: msg,
     });
     defects.push({
+      code: 'VISUAL_PERSONA_ERROR',
       persona: 'visual-stability',
       category: 'visual_stability',
       severity: 'high',
@@ -332,6 +356,7 @@ export async function runVisualStabilityPersona(opts: {
       endpoint: profile.routes.dashboard,
       selector: 'main',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
+      evidence: { error: msg },
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),

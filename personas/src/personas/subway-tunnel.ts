@@ -186,6 +186,7 @@ export async function runSubwayTunnelPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'RELIABILITY_MOBILE_HTTP_500',
           persona: 'subway-tunnel',
           category: 'reliability',
           severity: 'critical',
@@ -194,6 +195,7 @@ export async function runSubwayTunnelPersona(opts: {
           endpoint: profile.routes.apiTransfers,
           selector: profile.selectors.transferSubmit,
           stack_trace: `HTTP 500 Internal Server Error at POST ${profile.routes.apiTransfers}`,
+          evidence: { dropped_packets: droppedCount, server_500_responses: server500Responses },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -227,6 +229,7 @@ export async function runSubwayTunnelPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'IDEMPOTENCY_DUPLICATE_DEBIT',
           persona: 'subway-tunnel',
           category: 'idempotency',
           severity: 'critical',
@@ -235,6 +238,12 @@ export async function runSubwayTunnelPersona(opts: {
           endpoint: profile.routes.apiTransfers,
           selector: profile.selectors.transferSubmit,
           stack_trace: `IdempotencyViolation: double-click deducted ${deducted}c instead of ${expectedAmount}c`,
+          evidence: {
+            expected_cents: expectedAmount,
+            deducted_cents: deducted,
+            created_transfer_count: createdTransferIds.size,
+            dropped_packets: droppedCount,
+          },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -268,6 +277,7 @@ export async function runSubwayTunnelPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'RELIABILITY_TRANSFER_UNSETTLED',
           persona: 'subway-tunnel',
           category: 'reliability',
           severity: 'high',
@@ -276,6 +286,11 @@ export async function runSubwayTunnelPersona(opts: {
           endpoint: profile.routes.apiTransfers,
           selector: profile.selectors.transferSubmit,
           stack_trace: `TransferUnsettled: deducted=${deducted}c expected=${expectedAmount}c`,
+          evidence: {
+            expected_cents: expectedAmount,
+            deducted_cents: deducted,
+            dropped_packets: droppedCount,
+          },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -340,6 +355,7 @@ export async function runSubwayTunnelPersona(opts: {
       detail: msg,
     });
     defects.push({
+      code: 'SUBWAY_PERSONA_ERROR',
       persona: 'subway-tunnel',
       category: 'reliability',
       severity: 'high',
@@ -348,6 +364,7 @@ export async function runSubwayTunnelPersona(opts: {
       endpoint: profile.routes.transfers,
       selector: profile.selectors.transferForm,
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
+      evidence: { error: msg },
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.transfers}` }),

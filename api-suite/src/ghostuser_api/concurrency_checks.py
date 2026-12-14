@@ -75,6 +75,7 @@ async def run_concurrency_checks(
                 persona="api-fuzzer",
                 category="reliability",
                 severity="critical",
+                code="RELIABILITY_BALANCE_READ_FAILED",
                 title=f"Unable to read transfer balance from GET {prof.routes.api_transfers}",
                 description=f"Expected HTTP 200 JSON with balance_cents, got HTTP {bal_before_resp.status_code}.",
                 endpoint=prof.routes.api_transfers,
@@ -82,6 +83,7 @@ async def run_concurrency_checks(
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_transfers}", headers=headers),
+                evidence={"phase": "idempotency_pre_read", "status": bal_before_resp.status_code},
             )
         )
     else:
@@ -133,13 +135,18 @@ async def run_concurrency_checks(
                     persona="api-fuzzer",
                     category="idempotency" if dup_violation and not has_500 else "reliability",
                     severity="critical",
+                    code=(
+                        "IDEMPOTENCY_PARALLEL_DUPLICATE"
+                        if dup_violation
+                        else ("RELIABILITY_IDEMPOTENCY_500" if has_500 else "RELIABILITY_IDEMPOTENCY_UNSETTLED")
+                    ),
                     title=(
                         "Idempotency-Key replay created duplicate transfers under parallel requests"
                         if dup_violation
                         else (
                             f"HTTP 500 during parallel Idempotency-Key transfer replay on {prof.routes.api_transfers}"
                             if has_500
-                            else f"Parallel Idempotency-Key transfer replay did not settle cleanly ({statuses})"
+                            else "Parallel Idempotency-Key transfer replay did not settle cleanly"
                         )
                     ),
                     description=(
@@ -157,6 +164,13 @@ async def run_concurrency_checks(
                     repro_curl=build_curl_repro(
                         "POST", f"{target_url}{prof.routes.api_transfers}", headers=idem_headers, body=tx_payload
                     ),
+                    evidence={
+                        "statuses": statuses,
+                        "uniqueTxIds": len(tx_ids),
+                        "deductedCents": deducted,
+                        "expectedDeductedCents": 1500,
+                        "successCount": success_count,
+                    },
                 )
             )
         else:
@@ -195,6 +209,7 @@ async def run_concurrency_checks(
                 persona="api-fuzzer",
                 category="reliability",
                 severity="critical",
+                code="RELIABILITY_BALANCE_READ_FAILED",
                 title=f"Unable to read transfer balance before race check on {prof.routes.api_transfers}",
                 description=f"GET {prof.routes.api_transfers} returned {bal_race_before_resp.status_code}.",
                 endpoint=prof.routes.api_transfers,
@@ -202,6 +217,7 @@ async def run_concurrency_checks(
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_transfers}", headers=headers),
+                evidence={"phase": "race_pre_read", "status": bal_race_before_resp.status_code},
             )
         )
     else:
@@ -242,6 +258,7 @@ async def run_concurrency_checks(
                     persona="api-fuzzer",
                     category="reliability",
                     severity="critical",
+                    code="RELIABILITY_PARALLEL_TRANSFER_REJECTED",
                     title=f"Parallel POST {prof.routes.api_transfers} requests unexpectedly rejected",
                     description=f"Expected 2 simultaneous transfers to return 201, got HTTP statuses={statuses}.",
                     endpoint=prof.routes.api_transfers,
@@ -254,6 +271,11 @@ async def run_concurrency_checks(
                         headers=headers,
                         body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
                     ),
+                    evidence={
+                        "statuses": statuses,
+                        "succeededCount": succeeded_count,
+                        "expectedSucceededCount": 2,
+                    },
                 )
             )
         elif actual_race_deduction != expected_race_deduction:
@@ -274,6 +296,7 @@ async def run_concurrency_checks(
                     persona="api-fuzzer",
                     category="concurrency",
                     severity="critical",
+                    code="CONCURRENCY_TRANSFER_BALANCE_RACE",
                     title=f"Parallel POST {prof.routes.api_transfers} race condition causes lost balance update",
                     description=(
                         f"{succeeded_count} parallel transfers succeeded (201) totaling {expected_race_deduction}c, "
@@ -292,6 +315,13 @@ async def run_concurrency_checks(
                         headers=headers,
                         body={"recipient": "Race Check", "amount_cents": 1200, "currency": prof.locale.currency},
                     ),
+                    evidence={
+                        "succeededCount": succeeded_count,
+                        "expectedDeductionCents": expected_race_deduction,
+                        "actualDeductionCents": actual_race_deduction,
+                        "balanceBeforeCents": bal_race_before,
+                        "balanceAfterCents": bal_race_after,
+                    },
                 )
             )
         else:
@@ -357,10 +387,11 @@ async def run_concurrency_checks(
                     persona="api-fuzzer",
                     category="concurrency" if both_200 else "reliability",
                     severity="high",
+                    code="CONCURRENCY_OPTIMISTIC_LOCK_BYPASS" if both_200 else "RELIABILITY_OPTIMISTIC_LOCK_ERROR",
                     title=(
                         f"Optimistic locking bypassed on concurrent PATCH {prof.routes.api_orders}/:id"
                         if both_200
-                        else f"Unexpected parallel PATCH statuses {statuses} on {prof.routes.api_orders}/:id"
+                        else f"Unexpected parallel PATCH statuses on {prof.routes.api_orders}/:id"
                     ),
                     description=(
                         f"Two simultaneous PATCHes with version={version} returned "
@@ -376,6 +407,7 @@ async def run_concurrency_checks(
                         headers=headers,
                         body={"status": "APPROVED", "version": 1},
                     ),
+                    evidence={"statuses": statuses, "expected": [200, 409], "version": version},
                 )
             )
         else:
@@ -409,7 +441,8 @@ async def run_concurrency_checks(
                 persona="api-fuzzer",
                 category="reliability",
                 severity="high",
-                title=f"Unable to create probe order for optimistic lock check ({probe_order_resp.status_code})",
+                code="RELIABILITY_OPTIMISTIC_LOCK_SETUP_FAILED",
+                title="Unable to create probe order for optimistic lock check",
                 description=(
                     f"POST {prof.routes.api_orders} returned HTTP "
                     f"{probe_order_resp.status_code} instead of 201."
@@ -431,6 +464,7 @@ async def run_concurrency_checks(
                         "currency": prof.locale.currency,
                     },
                 ),
+                evidence={"status": probe_order_resp.status_code},
             )
         )
 

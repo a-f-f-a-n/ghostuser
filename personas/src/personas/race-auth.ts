@@ -106,17 +106,25 @@ export async function runRaceAuthPersona(opts: {
         detail: `Statuses=[${txA.status()}, ${txB.status()}], expected debit ${expectedDrop}c, observed ${actualDrop}c (${beforeBalance} -> ${afterBalance})`,
       });
       defects.push({
+        code: actualDrop !== expectedDrop ? 'CONCURRENCY_TRANSFER_DOUBLE_SPEND' : 'RELIABILITY_CONCURRENT_TRANSFER_ERROR',
         persona: 'race-auth',
         category: actualDrop !== expectedDrop ? 'concurrency' : 'reliability',
         severity: 'critical',
         title:
           actualDrop !== expectedDrop
             ? 'Concurrent multi-tab transfer race condition causes lost update / double-spend'
-            : `Concurrent multi-tab transfer requests failed (${txA.status()}, ${txB.status()})`,
+            : 'Concurrent multi-tab transfer requests failed',
         description: `Two parallel isolated browser contexts executed 2000c transfers concurrently (${txA.status()}, ${txB.status()}). Balance dropped ${actualDrop}c instead of ${expectedDrop}c.`,
         endpoint: profile.routes.apiTransfers,
         selector: profile.selectors.currentBalance,
         stack_trace: `RaceCondition: statuses=[${txA.status()},${txB.status()}] balance before=${beforeBalance} after=${afterBalance} expected_drop=${expectedDrop}`,
+        evidence: {
+          statuses: [txA.status(), txB.status()],
+          before_balance_cents: beforeBalance,
+          after_balance_cents: afterBalance,
+          expected_drop_cents: expectedDrop,
+          actual_drop_cents: actualDrop,
+        },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -182,16 +190,18 @@ export async function runRaceAuthPersona(opts: {
             detail: `Expected [200, 409] on concurrent PATCH version=${tempOrder.version}, got [${patchA.status()}, ${patchB.status()}]`,
           });
           defects.push({
+            code: both200 ? 'CONCURRENCY_OPTIMISTIC_LOCK_BYPASS' : 'RELIABILITY_OPTIMISTIC_LOCK_ERROR',
             persona: 'race-auth',
             category: both200 ? 'concurrency' : 'reliability',
             severity: 'high',
             title: both200
               ? `Optimistic lock bypassed on concurrent PATCH ${profile.routes.apiOrders}/:id`
-              : `Unexpected concurrent PATCH statuses [${patchA.status()}, ${patchB.status()}]`,
+              : `Unexpected concurrent PATCH statuses on ${profile.routes.apiOrders}/:id`,
             description: `Two concurrent PATCH requests with version=${tempOrder.version} returned [${patchA.status()}, ${patchB.status()}] instead of [200, 409 Conflict].`,
             endpoint: `${profile.routes.apiOrders}/:id`,
             selector: 'table',
             stack_trace: `OptimisticLockCheck: statuses=[${patchA.status()},${patchB.status()}] for version=${tempOrder.version}`,
+            evidence: { statuses: [patchA.status(), patchB.status()], expected: [200, 409] },
             trace_id: traceCtx.traceId,
             traceparent: traceCtx.traceparent,
             repro_curl: buildCurlRepro({
@@ -237,14 +247,16 @@ export async function runRaceAuthPersona(opts: {
         detail: `Failed to create probe order: HTTP ${tempOrderRes.status()}`,
       });
       defects.push({
+        code: 'RELIABILITY_OPTIMISTIC_LOCK_SETUP_FAILED',
         persona: 'race-auth',
         category: 'reliability',
         severity: 'high',
-        title: `Unable to create probe order for optimistic lock check (HTTP ${tempOrderRes.status()})`,
+        title: 'Unable to create probe order for optimistic lock check',
         description: `POST ${profile.routes.apiOrders} returned ${tempOrderRes.status()} instead of 201 Created.`,
         endpoint: profile.routes.apiOrders,
         selector: 'table',
         stack_trace: `OptimisticLockSetupFailed: POST ${profile.routes.apiOrders} -> ${tempOrderRes.status()}`,
+        evidence: { status: tempOrderRes.status() },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -299,6 +311,11 @@ export async function runRaceAuthPersona(opts: {
         detail: `IDOR probe on ${targetIdorId}: API=${idorApiRes.status()} Web=${webStatus}`,
       });
       defects.push({
+        code: leaked
+          ? 'SECURITY_CROSS_TENANT_IDOR'
+          : idorApiRes.status() >= 500 || webStatus >= 500
+            ? 'RELIABILITY_IDOR_PROBE_5XX'
+            : 'SECURITY_IDOR_UNEXPECTED_STATUS',
         persona: 'race-auth',
         category: leaked ? 'security' : idorApiRes.status() >= 500 || webStatus >= 500 ? 'reliability' : 'security',
         severity: leaked ? 'critical' : 'high',
@@ -311,6 +328,7 @@ export async function runRaceAuthPersona(opts: {
         stack_trace: leaked
           ? `IDORBypass: read ${targetIdorId} status=${idorApiRes.status()} web=${webStatus}`
           : `IDORUnexpectedStatus: read ${targetIdorId} api=${idorApiRes.status()} web=${webStatus}`,
+        evidence: { api_status: idorApiRes.status(), web_status: webStatus, target_id: targetIdorId },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -354,6 +372,7 @@ export async function runRaceAuthPersona(opts: {
       detail: msg,
     });
     defects.push({
+      code: 'RACE_AUTH_PERSONA_ERROR',
       persona: 'race-auth',
       category: 'concurrency',
       severity: 'high',
@@ -362,6 +381,7 @@ export async function runRaceAuthPersona(opts: {
       endpoint: profile.routes.apiTransfers,
       selector: 'main',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
+      evidence: { error: msg },
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       repro_curl: buildCurlRepro({

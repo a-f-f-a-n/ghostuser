@@ -440,6 +440,7 @@ func extractReplayExpectations(manifest map[string]any) replayExpectations {
 					continue
 				}
 				df := models.DefectFinding{
+					Code:       stringField(m, "code"),
 					Persona:    stringField(m, "persona"),
 					Category:   stringField(m, "category"),
 					Severity:   stringField(m, "severity"),

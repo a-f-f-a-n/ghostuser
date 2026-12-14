@@ -164,6 +164,7 @@ describe('GhostUser Personas Engine Unit Tests', () => {
 
     const summary = buildExpectedDefects([
       {
+        code: 'IDEMPOTENCY_DUPLICATE_DEBIT',
         persona: 'subway-tunnel',
         category: 'idempotency',
         severity: 'critical',
@@ -180,6 +181,7 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     ]);
     expect(summary).toEqual([
       {
+        code: 'IDEMPOTENCY_DUPLICATE_DEBIT',
         persona: 'subway-tunnel',
         category: 'idempotency',
         severity: 'critical',

@@ -138,6 +138,12 @@ func (m *MemoryStore) UpsertDefect(_ context.Context, defect models.DefectFindin
 		existing.Severity = defect.Severity
 		existing.TraceID = defect.TraceID
 		existing.Traceparent = defect.Traceparent
+		if defect.Code != "" {
+			existing.Code = defect.Code
+		}
+		if len(defect.Evidence) > 0 {
+			existing.Evidence = defect.Evidence
+		}
 		if defect.ReproCurl != "" {
 			existing.ReproCurl = defect.ReproCurl
 		}

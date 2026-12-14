@@ -147,19 +147,30 @@ func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding
 	if inc <= 0 {
 		inc = 1
 	}
+	evMap := d.Evidence
+	if evMap == nil {
+		evMap = map[string]any{}
+	}
+	evJSON, err := json.Marshal(evMap)
+	if err != nil {
+		return models.DefectFinding{}, err
+	}
 	var out models.DefectFinding
-	err := p.pool.QueryRow(ctx, `
+	var outEvRaw []byte
+	err = p.pool.QueryRow(ctx, `
 		INSERT INTO defects (
-			fingerprint, last_run_id, persona, category, severity, title, description,
-			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+			fingerprint, code, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, evidence, trace_id, traceparent, repro_curl, repro_playwright,
 			screenshot_path, trace_zip_path, har_path, console_log_path,
 			occurrences, first_seen_at, last_seen_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$22)
 		ON CONFLICT (fingerprint) DO UPDATE SET
+			code = CASE WHEN EXCLUDED.code <> '' THEN EXCLUDED.code ELSE defects.code END,
 			last_run_id = EXCLUDED.last_run_id,
 			severity = EXCLUDED.severity,
 			title = EXCLUDED.title,
 			description = EXCLUDED.description,
+			evidence = CASE WHEN EXCLUDED.evidence <> '{}'::jsonb THEN EXCLUDED.evidence ELSE defects.evidence END,
 			trace_id = EXCLUDED.trace_id,
 			traceparent = EXCLUDED.traceparent,
 			repro_curl = CASE WHEN EXCLUDED.repro_curl <> '' THEN EXCLUDED.repro_curl ELSE defects.repro_curl END,
@@ -170,20 +181,26 @@ func (p *PostgresStore) UpsertDefect(ctx context.Context, d models.DefectFinding
 			console_log_path = CASE WHEN EXCLUDED.console_log_path <> '' THEN EXCLUDED.console_log_path ELSE defects.console_log_path END,
 			occurrences = defects.occurrences + EXCLUDED.occurrences,
 			last_seen_at = EXCLUDED.last_seen_at
-		RETURNING fingerprint, last_run_id, persona, category, severity, title, description,
-			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+		RETURNING fingerprint, code, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, evidence, trace_id, traceparent, repro_curl, repro_playwright,
 			screenshot_path, trace_zip_path, har_path, console_log_path,
 			occurrences, first_seen_at, last_seen_at
 	`,
-		d.Fingerprint, d.RunID, d.Persona, d.Category, d.Severity, d.Title, d.Description,
-		d.Endpoint, d.Selector, d.StackTrace, d.TraceID, d.Traceparent, d.ReproCurl, d.ReproPlaywright,
+		d.Fingerprint, d.Code, d.RunID, d.Persona, d.Category, d.Severity, d.Title, d.Description,
+		d.Endpoint, d.Selector, d.StackTrace, evJSON, d.TraceID, d.Traceparent, d.ReproCurl, d.ReproPlaywright,
 		d.ScreenshotPath, d.TraceZipPath, d.HarPath, d.ConsoleLogPath, inc, now,
 	).Scan(
-		&out.Fingerprint, &out.RunID, &out.Persona, &out.Category, &out.Severity, &out.Title, &out.Description,
-		&out.Endpoint, &out.Selector, &out.StackTrace, &out.TraceID, &out.Traceparent, &out.ReproCurl, &out.ReproPlaywright,
+		&out.Fingerprint, &out.Code, &out.RunID, &out.Persona, &out.Category, &out.Severity, &out.Title, &out.Description,
+		&out.Endpoint, &out.Selector, &out.StackTrace, &outEvRaw, &out.TraceID, &out.Traceparent, &out.ReproCurl, &out.ReproPlaywright,
 		&out.ScreenshotPath, &out.TraceZipPath, &out.HarPath, &out.ConsoleLogPath,
 		&out.Occurrences, &out.FirstSeenAt, &out.LastSeenAt,
 	)
+	if err == nil && len(outEvRaw) > 0 {
+		var parsed map[string]any
+		if json.Unmarshal(outEvRaw, &parsed) == nil && len(parsed) > 0 {
+			out.Evidence = parsed
+		}
+	}
 	return out, err
 }
 
@@ -192,8 +209,8 @@ func (p *PostgresStore) ListDefects(ctx context.Context, limit int) ([]models.De
 		limit = 50
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT fingerprint, last_run_id, persona, category, severity, title, description,
-			endpoint, selector, stack_trace, trace_id, traceparent, repro_curl, repro_playwright,
+		SELECT fingerprint, code, last_run_id, persona, category, severity, title, description,
+			endpoint, selector, stack_trace, evidence, trace_id, traceparent, repro_curl, repro_playwright,
 			screenshot_path, trace_zip_path, har_path, console_log_path,
 			occurrences, first_seen_at, last_seen_at
 		FROM defects
@@ -207,13 +224,20 @@ func (p *PostgresStore) ListDefects(ctx context.Context, limit int) ([]models.De
 	out := make([]models.DefectFinding, 0, limit)
 	for rows.Next() {
 		var d models.DefectFinding
+		var evRaw []byte
 		if err := rows.Scan(
-			&d.Fingerprint, &d.RunID, &d.Persona, &d.Category, &d.Severity, &d.Title, &d.Description,
-			&d.Endpoint, &d.Selector, &d.StackTrace, &d.TraceID, &d.Traceparent, &d.ReproCurl, &d.ReproPlaywright,
+			&d.Fingerprint, &d.Code, &d.RunID, &d.Persona, &d.Category, &d.Severity, &d.Title, &d.Description,
+			&d.Endpoint, &d.Selector, &d.StackTrace, &evRaw, &d.TraceID, &d.Traceparent, &d.ReproCurl, &d.ReproPlaywright,
 			&d.ScreenshotPath, &d.TraceZipPath, &d.HarPath, &d.ConsoleLogPath,
 			&d.Occurrences, &d.FirstSeenAt, &d.LastSeenAt,
 		); err != nil {
 			return nil, err
+		}
+		if len(evRaw) > 0 {
+			var parsed map[string]any
+			if json.Unmarshal(evRaw, &parsed) == nil && len(parsed) > 0 {
+				d.Evidence = parsed
+			}
 		}
 		out = append(out, d)
 	}

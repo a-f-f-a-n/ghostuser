@@ -51,14 +51,32 @@ func NormalizeSelector(sel string) string {
 	return strings.TrimSpace(multiSpcRe.ReplaceAllString(sel, " "))
 }
 
+func NormalizeTitle(title string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	s = orderIDRe.ReplaceAllString(s, "/:id")
+	s = uuidRe.ReplaceAllString(s, "<uuid>")
+	s = multiSpcRe.ReplaceAllString(s, " ")
+	return s
+}
+
 func ComputeFingerprint(d models.DefectFinding) string {
-	canonical := strings.Join([]string{
-		strings.ToLower(strings.TrimSpace(d.Category)),
-		NormalizeEndpoint(d.Endpoint),
-		NormalizeSelector(d.Selector),
-		NormalizeStackTrace(d.StackTrace),
-		strings.ToLower(strings.TrimSpace(d.Title)),
-	}, "|")
+	var canonical string
+	if code := strings.ToUpper(strings.TrimSpace(d.Code)); code != "" {
+		canonical = strings.Join([]string{
+			strings.ToLower(strings.TrimSpace(d.Category)),
+			code,
+			NormalizeEndpoint(d.Endpoint),
+			NormalizeSelector(d.Selector),
+		}, "|")
+	} else {
+		canonical = strings.Join([]string{
+			strings.ToLower(strings.TrimSpace(d.Category)),
+			NormalizeEndpoint(d.Endpoint),
+			NormalizeSelector(d.Selector),
+			NormalizeStackTrace(d.StackTrace),
+			NormalizeTitle(d.Title),
+		}, "|")
+	}
 	sum := sha256.Sum256([]byte(canonical))
 	return "fp_" + hex.EncodeToString(sum[:8])
 }
@@ -92,6 +110,12 @@ func DeduplicateFindings(findings []models.DefectFinding) []models.DefectFinding
 			out[idx].Occurrences += f.Occurrences
 			if severityRank(f.Severity) > severityRank(out[idx].Severity) {
 				out[idx].Severity = f.Severity
+			}
+			if out[idx].Code == "" && f.Code != "" {
+				out[idx].Code = f.Code
+			}
+			if len(out[idx].Evidence) == 0 && len(f.Evidence) > 0 {
+				out[idx].Evidence = f.Evidence
 			}
 			if out[idx].ReproCurl == "" && f.ReproCurl != "" {
 				out[idx].ReproCurl = f.ReproCurl

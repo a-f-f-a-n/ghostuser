@@ -89,6 +89,7 @@ export async function runKeyboardA11yPersona(opts: {
         detail: `Tab traversal did not focus submit control ${profile.selectors.loginSubmit} within 15 steps`,
       });
       defects.push({
+        code: 'A11Y_LOGIN_SUBMIT_UNREACHABLE',
         persona: 'keyboard-a11y',
         category: 'accessibility',
         severity: 'high',
@@ -97,6 +98,7 @@ export async function runKeyboardA11yPersona(opts: {
         endpoint: profile.routes.login,
         selector: profile.selectors.loginSubmit,
         stack_trace: `KeyboardUnreachable: ${profile.selectors.loginSubmit} at ${profile.routes.login}`,
+        evidence: { wcag: '2.1.1', max_tab_stops: 15 },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.login}` }),
@@ -244,6 +246,7 @@ export async function runKeyboardA11yPersona(opts: {
           detail: `Focus trapped on ${trappedSelector}`,
         });
         defects.push({
+          code: 'A11Y_KEYBOARD_FOCUS_TRAP',
           persona: 'keyboard-a11y',
           category: 'accessibility',
           severity: 'critical',
@@ -252,6 +255,7 @@ export async function runKeyboardA11yPersona(opts: {
           endpoint: routePath,
           selector: trappedSelector,
           stack_trace: `KeyboardTrapError at ${routePath} selector=${trappedSelector}`,
+          evidence: { wcag: '2.1.2', trapped_selector: trappedSelector },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${routePath}` }),
@@ -306,7 +310,9 @@ export async function runKeyboardA11yPersona(opts: {
         for (const v of axeResults.violations) {
           const sel = flattenAxeTarget(v.nodes[0]?.target?.[0] ?? 'main');
           const severity = v.impact === 'critical' ? 'critical' : v.impact === 'serious' ? 'high' : 'medium';
+          const wcagCode = `A11Y_WCAG_${v.id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
           defects.push({
+            code: wcagCode,
             persona: 'keyboard-a11y',
             category: 'accessibility',
             severity,
@@ -315,6 +321,7 @@ export async function runKeyboardA11yPersona(opts: {
             endpoint: routePath,
             selector: sel,
             stack_trace: `AxeViolation(${v.id}) impact=${v.impact} selector=${sel}`,
+            evidence: { rule_id: v.id, impact: v.impact, affected_nodes: v.nodes.length },
             trace_id: traceCtx.traceId,
             traceparent: traceCtx.traceparent,
             repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${routePath}` }),
@@ -356,6 +363,7 @@ export async function runKeyboardA11yPersona(opts: {
       detail: msg,
     });
     defects.push({
+      code: 'A11Y_PERSONA_ERROR',
       persona: 'keyboard-a11y',
       category: 'accessibility',
       severity: 'high',
@@ -364,6 +372,7 @@ export async function runKeyboardA11yPersona(opts: {
       endpoint: profile.routes.dashboard,
       selector: 'body',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
+      evidence: { error: msg },
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.dashboard}` }),

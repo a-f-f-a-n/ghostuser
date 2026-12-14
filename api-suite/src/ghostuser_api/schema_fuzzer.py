@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any
 
@@ -206,6 +207,7 @@ async def run_schema_and_stateful_checks(
                     persona="api-fuzzer",
                     category="schema_drift",
                     severity="critical",
+                    code="SCHEMA_DRIFT_POST_ORDER",
                     title=f"OpenAPI schema drift on POST {prof.routes.api_orders} response",
                     description=f"Response violated components.schemas.Order: {drift_err}",
                     endpoint=prof.routes.api_orders,
@@ -215,6 +217,7 @@ async def run_schema_and_stateful_checks(
                     repro_curl=build_curl_repro(
                         "POST", f"{target_url}{prof.routes.api_orders}", headers=headers, body=create_payload
                     ),
+                    evidence={"operation": "POST", "driftError": drift_err},
                 )
             )
 
@@ -230,6 +233,7 @@ async def run_schema_and_stateful_checks(
                             persona="api-fuzzer",
                             category="schema_drift",
                             severity="critical",
+                            code="SCHEMA_DRIFT_GET_ORDER",
                             title=f"OpenAPI schema drift on GET {prof.routes.api_orders}/:id response",
                             description=f"Response violated Order schema: {drift_err}",
                             endpoint=f"{prof.routes.api_orders}/:id",
@@ -239,6 +243,7 @@ async def run_schema_and_stateful_checks(
                             repro_curl=build_curl_repro(
                                 "GET", f"{target_url}{prof.routes.api_orders}/{created_id}", headers=headers
                             ),
+                            evidence={"operation": "GET", "orderId": created_id, "driftError": drift_err},
                         )
                     )
             else:
@@ -262,6 +267,7 @@ async def run_schema_and_stateful_checks(
                             persona="api-fuzzer",
                             category="schema_drift",
                             severity="critical",
+                            code="SCHEMA_DRIFT_PATCH_ORDER",
                             title=f"OpenAPI schema drift on PATCH {prof.routes.api_orders}/:id response",
                             description=f"Response violated Order schema: {drift_err}",
                             endpoint=f"{prof.routes.api_orders}/:id",
@@ -274,6 +280,7 @@ async def run_schema_and_stateful_checks(
                                 headers=headers,
                                 body={"status": "APPROVED", "version": patch_version},
                             ),
+                            evidence={"operation": "PATCH", "orderId": created_id, "driftError": drift_err},
                         )
                     )
                 if initial_version is not None and patch_body.get("version") != initial_version + 1:
@@ -309,6 +316,7 @@ async def run_schema_and_stateful_checks(
                         persona="api-fuzzer",
                         category="schema_drift",
                         severity="critical",
+                        code="SCHEMA_DRIFT_LIST_ORDERS",
                         title=f"OpenAPI schema drift on GET {prof.routes.api_orders} items",
                         description=f"List item violated Order schema: {drift_err}",
                         endpoint=prof.routes.api_orders,
@@ -316,6 +324,7 @@ async def run_schema_and_stateful_checks(
                         trace_id=trace_ctx.trace_id,
                         traceparent=trace_ctx.traceparent,
                         repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_orders}", headers=headers),
+                        evidence={"operation": "LIST", "driftError": drift_err},
                     )
                 )
 
@@ -325,7 +334,8 @@ async def run_schema_and_stateful_checks(
                 persona="api-fuzzer",
                 category="reliability",
                 severity="critical",
-                title=f"Stateful API lifecycle failure: {err}",
+                code="RELIABILITY_STATEFUL_LIFECYCLE_FAILURE",
+                title="Stateful API CRUD lifecycle check failed",
                 description=err,
                 endpoint=prof.routes.api_orders,
                 stack_trace=f"StatefulLifecycleError: {err}",
@@ -334,6 +344,7 @@ async def run_schema_and_stateful_checks(
                 repro_curl=build_curl_repro(
                     "POST", f"{target_url}{prof.routes.api_orders}", headers=headers, body=create_payload
                 ),
+                evidence={"error": err},
             )
         )
 
@@ -360,11 +371,13 @@ async def run_schema_and_stateful_checks(
         is_5xx = "server error" in f["title"].lower() or "500" in f["message"]
         if is_schema:
             schema_drift_count += 1
+        norm_check = re.sub(r"[^A-Z0-9]+", "_", f["check_name"].upper()).strip("_") or "UNKNOWN"
         defects.append(
             DefectFinding(
                 persona="api-fuzzer",
                 category="schema_drift" if is_schema else ("reliability" if is_5xx else "functional"),
                 severity="critical" if (is_schema or is_5xx) else "high",
+                code=f"SCHEMATHESIS_{norm_check}",
                 title=f"Schemathesis [{f['operation']}]: {f['title']}",
                 description=f["message"][:600],
                 endpoint=f["endpoint"],
@@ -372,6 +385,7 @@ async def run_schema_and_stateful_checks(
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=f["curl"] or build_curl_repro("GET", f"{target_url}{f['endpoint']}", headers=headers),
+                evidence={"operation": f["operation"], "code": f["code"], "check_name": f["check_name"]},
             )
         )
 

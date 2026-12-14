@@ -23,29 +23,31 @@ type StepResult struct {
 }
 
 type DefectFinding struct {
-	ID              string    `json:"id,omitempty"`
-	RunID           string    `json:"run_id,omitempty"`
-	Fingerprint     string    `json:"fingerprint"`
-	Persona         string    `json:"persona"`
-	Category        string    `json:"category"`
-	Severity        string    `json:"severity"` // critical | high | medium | low
-	Title           string    `json:"title"`
-	Description     string    `json:"description"`
-	Endpoint        string    `json:"endpoint"`
-	Selector        string    `json:"selector"`
-	StackTrace      string    `json:"stack_trace"`
-	TraceID         string    `json:"trace_id"`
-	Traceparent     string    `json:"traceparent"`
-	ReproCurl       string    `json:"repro_curl"`
-	ReproPlaywright string    `json:"repro_playwright"`
-	ScreenshotPath  string    `json:"screenshot_path,omitempty"`
-	TraceZipPath    string    `json:"trace_zip_path,omitempty"`
-	HarPath         string    `json:"har_path,omitempty"`
-	ConsoleLogPath  string    `json:"console_log_path,omitempty"`
-	Occurrences     int       `json:"occurrences"`
-	IsNewRegression bool      `json:"is_new_regression"`
-	FirstSeenAt     time.Time `json:"first_seen_at"`
-	LastSeenAt      time.Time `json:"last_seen_at"`
+	ID              string         `json:"id,omitempty"`
+	RunID           string         `json:"run_id,omitempty"`
+	Fingerprint     string         `json:"fingerprint"`
+	Code            string         `json:"code,omitempty"`
+	Persona         string         `json:"persona"`
+	Category        string         `json:"category"`
+	Severity        string         `json:"severity"` // critical | high | medium | low
+	Title           string         `json:"title"`
+	Description     string         `json:"description"`
+	Endpoint        string         `json:"endpoint"`
+	Selector        string         `json:"selector"`
+	StackTrace      string         `json:"stack_trace"`
+	Evidence        map[string]any `json:"evidence,omitempty"`
+	TraceID         string         `json:"trace_id"`
+	Traceparent     string         `json:"traceparent"`
+	ReproCurl       string         `json:"repro_curl"`
+	ReproPlaywright string         `json:"repro_playwright"`
+	ScreenshotPath  string         `json:"screenshot_path,omitempty"`
+	TraceZipPath    string         `json:"trace_zip_path,omitempty"`
+	HarPath         string         `json:"har_path,omitempty"`
+	ConsoleLogPath  string         `json:"console_log_path,omitempty"`
+	Occurrences     int            `json:"occurrences"`
+	IsNewRegression bool           `json:"is_new_regression"`
+	FirstSeenAt     time.Time      `json:"first_seen_at"`
+	LastSeenAt      time.Time      `json:"last_seen_at"`
 }
 
 type WebVitals struct {

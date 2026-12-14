@@ -279,3 +279,106 @@ func TestEvaluateGateZeroCLSInpConsoleAndMarkdownEscaping(t *testing.T) {
 		t.Fatalf("unexpected markdown output:\n%s", md)
 	}
 }
+
+func TestStableFingerprintSeparatesIdentityFromMeasurements(t *testing.T) {
+	// Horizontal overflow measurements (14px vs 17px vs 21px) with same stable Code collapse cleanly
+	overflows := []models.DefectFinding{
+		{
+			Code:       "VISUAL_HORIZONTAL_OVERFLOW",
+			Persona:    "visual-stability",
+			Category:   "visual_stability",
+			Severity:   "high",
+			Title:      "Horizontal overflow detected: 14px",
+			Endpoint:   "/dashboard",
+			Selector:   "main",
+			StackTrace: "LayoutOverflow(360px): overflowPx=14",
+			Evidence:   map[string]any{"overflow_px": 14, "viewport_width": 360},
+		},
+		{
+			Code:       "VISUAL_HORIZONTAL_OVERFLOW",
+			Persona:    "visual-stability",
+			Category:   "visual_stability",
+			Severity:   "high",
+			Title:      "Horizontal overflow detected: 17px",
+			Endpoint:   "/dashboard",
+			Selector:   "main",
+			StackTrace: "LayoutOverflow(360px): overflowPx=17",
+			Evidence:   map[string]any{"overflow_px": 17, "viewport_width": 360},
+		},
+		{
+			Code:       "VISUAL_HORIZONTAL_OVERFLOW",
+			Persona:    "visual-stability",
+			Category:   "visual_stability",
+			Severity:   "high",
+			Title:      "Horizontal overflow detected: 21px",
+			Endpoint:   "/dashboard",
+			Selector:   "main",
+			StackTrace: "LayoutOverflow(1440px): overflowPx=21",
+			Evidence:   map[string]any{"overflow_px": 21, "viewport_width": 1440},
+		},
+	}
+	deduped := DeduplicateFindings(overflows)
+	if len(deduped) != 1 {
+		t.Fatalf("expected 3 overflow measurements with same Code to deduplicate into 1, got %d", len(deduped))
+	}
+	if deduped[0].Occurrences != 3 || deduped[0].Code != "VISUAL_HORIZONTAL_OVERFLOW" {
+		t.Fatalf("unexpected deduplicated finding: %+v", deduped[0])
+	}
+
+	// Fluctuating CLS measurements (0.1872 vs 0.1945) yield the exact same fingerprint
+	clsA := ComputeFingerprint(models.DefectFinding{
+		Code:       "VISUAL_CLS_BUDGET_EXCEEDED",
+		Category:   "visual_stability",
+		Title:      "Cumulative Layout Shift exceeds 0.10 budget",
+		Endpoint:   "/dashboard",
+		Selector:   "#chaos-cls-banner",
+		StackTrace: "WebVitalsCLSExceeded: cls=0.1872 > 0.10",
+		Evidence:   map[string]any{"cls": 0.1872},
+	})
+	clsB := ComputeFingerprint(models.DefectFinding{
+		Code:       "VISUAL_CLS_BUDGET_EXCEEDED",
+		Category:   "visual_stability",
+		Title:      "Cumulative Layout Shift exceeds 0.10 budget",
+		Endpoint:   "/dashboard",
+		Selector:   "#chaos-cls-banner",
+		StackTrace: "WebVitalsCLSExceeded: cls=0.1945 > 0.10",
+		Evidence:   map[string]any{"cls": 0.1945},
+	})
+	if clsA != clsB {
+		t.Fatalf("expected fluctuating CLS measurements with same Code to share fingerprint: %s vs %s", clsA, clsB)
+	}
+
+	// Distinct rule codes on the same endpoint and selector must remain distinct
+	btnName := ComputeFingerprint(models.DefectFinding{
+		Code:     "A11Y_WCAG_BUTTON_NAME",
+		Category: "accessibility",
+		Endpoint: "/dashboard",
+		Selector: "button.submit",
+	})
+	contrast := ComputeFingerprint(models.DefectFinding{
+		Code:     "A11Y_WCAG_COLOR_CONTRAST",
+		Category: "accessibility",
+		Endpoint: "/dashboard",
+		Selector: "button.submit",
+	})
+	if btnName == contrast {
+		t.Fatalf("distinct WCAG rule codes collided on fingerprint %s", btnName)
+	}
+
+	// Legacy defects without Code still keep distinct status codes (401 vs 500) separate
+	legacy401 := ComputeFingerprint(models.DefectFinding{
+		Category:   "security",
+		Title:      "Expected HTTP 401 on /api/orders",
+		Endpoint:   "/api/orders",
+		StackTrace: "status=401",
+	})
+	legacy500 := ComputeFingerprint(models.DefectFinding{
+		Category:   "security",
+		Title:      "Expected HTTP 500 on /api/orders",
+		Endpoint:   "/api/orders",
+		StackTrace: "status=500",
+	})
+	if legacy401 == legacy500 {
+		t.Fatalf("legacy fingerprints should preserve distinct meaningful HTTP status codes")
+	}
+}

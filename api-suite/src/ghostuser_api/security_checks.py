@@ -53,6 +53,7 @@ async def run_security_checks(
                 persona="api-fuzzer",
                 category="security",
                 severity="critical",
+                code="SECURITY_AUTH_401_BYPASS",
                 title="Unauthenticated request bypassed 401 auth gate",
                 description=(
                     f"Expected 401 on unauthenticated GETs; got "
@@ -63,6 +64,10 @@ async def run_security_checks(
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_orders}"),
+                evidence={
+                    "ordersStatus": unauth_orders.status_code,
+                    "transfersStatus": unauth_transfers.status_code,
+                },
             )
         )
 
@@ -98,10 +103,15 @@ async def run_security_checks(
                 persona="api-fuzzer",
                 category="security" if is_sec else "reliability",
                 severity="critical" if leaked else "high",
-                title=(
-                    f"Cross-tenant IDOR vulnerability on {prof.routes.api_orders}/{idor_id}"
+                code=(
+                    "SECURITY_CROSS_TENANT_IDOR"
                     if leaked
-                    else f"Unexpected HTTP status on cross-tenant IDOR probe at {prof.routes.api_orders}/{idor_id}"
+                    else ("SECURITY_IDOR_UNEXPECTED_STATUS" if is_sec else "RELIABILITY_IDOR_PROBE_5XX")
+                ),
+                title=(
+                    f"Cross-tenant IDOR vulnerability on {prof.routes.api_orders}/:id"
+                    if leaked
+                    else f"Unexpected HTTP status on cross-tenant IDOR probe at {prof.routes.api_orders}/:id"
                 ),
                 description=(
                     f"Cross-tenant boundary probe on {prof.routes.api_orders}/{idor_id} returned "
@@ -114,6 +124,12 @@ async def run_security_checks(
                 repro_curl=build_curl_repro(
                     "GET", f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers
                 ),
+                evidence={
+                    "targetOrderId": idor_id,
+                    "getStatus": idor_get.status_code,
+                    "patchStatus": idor_patch.status_code,
+                    "expected": [403, 404],
+                },
             )
         )
 
@@ -173,6 +189,7 @@ async def run_security_checks(
                 persona="api-fuzzer",
                 category="security" if sqli_leaked else "functional",
                 severity="critical" if sqli_leaked else "medium",
+                code="SECURITY_SQLI_CROSS_TENANT_LEAK" if sqli_leaked else "FUNCTIONAL_BOUNDARY_VALIDATION",
                 title=(
                     f"SQL injection filter exposed cross-tenant records on GET {prof.routes.api_orders}"
                     if sqli_leaked
@@ -186,6 +203,7 @@ async def run_security_checks(
                 repro_curl=build_curl_repro(
                     "GET", f"{target_url}{prof.routes.api_orders}?limit=-1", headers=headers
                 ),
+                evidence={"failures": boundary_failures, "sqliLeaked": sqli_leaked},
             )
         )
 
@@ -219,6 +237,7 @@ async def run_security_checks(
                 persona="api-fuzzer",
                 category="security",
                 severity="high",
+                code="SECURITY_RATE_LIMIT_MISSING_429",
                 title="Rate limit 429 not enforced on burst requests",
                 description="Sent 16 rapid requests with X-RateLimit-Client header and did not receive HTTP 429.",
                 endpoint=prof.routes.api_orders,
@@ -226,6 +245,7 @@ async def run_security_checks(
                 trace_id=trace_ctx.trace_id,
                 traceparent=trace_ctx.traceparent,
                 repro_curl=build_curl_repro("GET", f"{target_url}{prof.routes.api_orders}", headers=rl_headers),
+                evidence={"attempts": 16, "retryAfter": retry_after},
             )
         )
 

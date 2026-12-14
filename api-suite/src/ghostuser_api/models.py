@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,7 @@ class DefectFinding(BaseModel):
     persona: str = "api-fuzzer"
     category: Category
     severity: Severity
+    code: str = ""
     title: str
     description: str
     endpoint: str
@@ -41,8 +42,9 @@ class DefectFinding(BaseModel):
     stack_trace: str
     trace_id: str
     traceparent: str
-    repro_curl: str
+    repro_curl: str = ""
     repro_playwright: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 class ApiSuiteResponse(BaseModel):

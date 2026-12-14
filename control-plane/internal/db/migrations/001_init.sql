@@ -73,3 +73,6 @@ CREATE TABLE IF NOT EXISTS remediations (
 CREATE INDEX IF NOT EXISTS idx_remediations_created_at ON remediations (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_defects_last_seen_at ON defects (last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_baselines_branch ON baselines (branch);
+
+ALTER TABLE defects ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';
+ALTER TABLE defects ADD COLUMN IF NOT EXISTS evidence JSONB NOT NULL DEFAULT '{}'::jsonb;

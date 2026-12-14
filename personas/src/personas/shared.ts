@@ -39,6 +39,7 @@ export function canonicalSha256(value: unknown): string {
 
 export function buildExpectedDefects(defects: DefectFinding[]): ExpectedDefectSummary[] {
   return defects.map((d) => ({
+    code: d.code,
     persona: d.persona,
     category: d.category,
     severity: d.severity,

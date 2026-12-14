@@ -463,3 +463,31 @@ func TestPropertyDeduplicateFindingsInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestPropertyStableCodeFingerprintInvariant(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261221))
+	for trial := 0; trial < 200; trial++ {
+		d1 := models.DefectFinding{
+			Code:       "VISUAL_HORIZONTAL_OVERFLOW",
+			Category:   "visual_stability",
+			Endpoint:   "/dashboard",
+			Selector:   "#chaos-overflow-box",
+			Title:      fmt.Sprintf("Horizontal overflow detected: %dpx", 1+rng.Intn(500)),
+			StackTrace: fmt.Sprintf("LayoutOverflow(%dpx): overflowPx=%d", 360+rng.Intn(1080), 1+rng.Intn(500)),
+			Evidence:   map[string]any{"overflow_px": 1 + rng.Intn(500)},
+		}
+		d2 := models.DefectFinding{
+			Code:       "visual_horizontal_overflow", // lower-case normalized to same code
+			Category:   "visual_stability",
+			Endpoint:   "/dashboard",
+			Selector:   "#chaos-overflow-box",
+			Title:      fmt.Sprintf("Horizontal overflow detected: %dpx", 1+rng.Intn(500)),
+			StackTrace: fmt.Sprintf("LayoutOverflow(%dpx): overflowPx=%d", 360+rng.Intn(1080), 1+rng.Intn(500)),
+			Evidence:   map[string]any{"overflow_px": 501 + rng.Intn(500)},
+		}
+		if fp1, fp2 := ComputeFingerprint(d1), ComputeFingerprint(d2); fp1 != fp2 {
+			t.Fatalf("trial %d: volatile measurements altered stable Code fingerprint (%s vs %s)", trial, fp1, fp2)
+		}
+	}
+}
+

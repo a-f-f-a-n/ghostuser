@@ -85,6 +85,7 @@ export async function runBoundarySafetyPersona(opts: {
           detail,
         });
         defects.push({
+          code: has5xx ? 'BOUNDARY_UNICODE_DST_5XX' : 'BOUNDARY_UNICODE_DST_MISMATCH',
           persona: 'boundary-safety',
           category: has5xx ? 'reliability' : 'functional',
           severity: 'high',
@@ -97,6 +98,11 @@ export async function runBoundarySafetyPersona(opts: {
           endpoint: profile.routes.apiOrders,
           selector: '#create-order-form',
           stack_trace: `BoundaryUnicodeDstFailure valid=${validDstRes.status()} unicodeMatch=${unicodeMatched} gap=${springGapRes.status()}`,
+          evidence: {
+            valid_status: validDstRes.status(),
+            unicode_matched: unicodeMatched,
+            spring_gap_status: springGapRes.status(),
+          },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -157,6 +163,7 @@ export async function runBoundarySafetyPersona(opts: {
         detail: `Unexpected status: big=${bigPayloadRes.status()} expired=${expiredCookieRes.status()}`,
       });
       defects.push({
+        code: 'BOUNDARY_PAYLOAD_OR_EXPIRED_SESSION',
         persona: 'boundary-safety',
         category: 'security',
         severity: 'high',
@@ -165,6 +172,10 @@ export async function runBoundarySafetyPersona(opts: {
         endpoint: profile.routes.apiOrders,
         selector: '#create-order-form',
         stack_trace: `BoundaryCheckFailure big=${bigPayloadRes.status()} expired=${expiredCookieRes.status()}`,
+        evidence: {
+          big_payload_status: bigPayloadRes.status(),
+          expired_cookie_status: expiredCookieRes.status(),
+        },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -219,18 +230,20 @@ export async function runBoundarySafetyPersona(opts: {
         detail: `Expected 403 on stale CSRF token, got ${staleCsrfRes.status()}`,
       });
       defects.push({
+        code: isBypass ? 'SECURITY_CSRF_BYPASS' : is5xx ? 'RELIABILITY_CSRF_PROBE_5XX' : 'SECURITY_CSRF_UNEXPECTED_STATUS',
         persona: 'boundary-safety',
         category: is5xx ? 'reliability' : 'security',
         severity: isBypass ? 'critical' : 'high',
         title: isBypass
           ? `CSRF protection bypassed on POST ${profile.routes.profile} with stale _csrf token`
-          : `Unexpected HTTP ${staleCsrfRes.status()} on stale CSRF probe at ${profile.routes.profile}`,
+          : `Unexpected HTTP status on stale CSRF probe at ${profile.routes.profile}`,
         description: `Cookie-authenticated form POST with invalid _csrf token returned HTTP ${staleCsrfRes.status()} instead of 403 Forbidden.`,
         endpoint: profile.routes.profile,
         selector: profileFormSelector,
         stack_trace: isBypass
           ? `CSRFBypass: POST ${profile.routes.profile} returned ${staleCsrfRes.status()} without valid CSRF token`
           : `CSRFProbeUnexpectedStatus: POST ${profile.routes.profile} returned ${staleCsrfRes.status()}`,
+        evidence: { actual_status: staleCsrfRes.status(), expected_status: 403 },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -306,6 +319,7 @@ export async function runBoundarySafetyPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: 'SECURITY_REFLECTED_XSS',
           persona: 'boundary-safety',
           category: 'security',
           severity: 'critical',
@@ -314,6 +328,7 @@ export async function runBoundarySafetyPersona(opts: {
           endpoint: profile.routes.orders,
           selector: profile.selectors.searchEcho,
           stack_trace: `ReflectedXSS at GET ${profile.routes.orders}?q=... (${profile.selectors.searchEcho})`,
+          evidence: { xss_triggered: xssTriggered, unescaped_html: unescapedXss },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -340,16 +355,18 @@ export async function runBoundarySafetyPersona(opts: {
           traceId: traceCtx.traceId,
         });
         defects.push({
+          code: sqliLeakedCrossTenant ? 'SECURITY_SQLI_CROSS_TENANT_LEAK' : 'RELIABILITY_SQLI_PROBE_FAILURE',
           persona: 'boundary-safety',
           category: sqliLeakedCrossTenant ? 'security' : 'reliability',
           severity: sqliLeakedCrossTenant ? 'critical' : 'high',
           title: sqliLeakedCrossTenant
             ? `SQL injection query leaked cross-tenant order on ${profile.routes.apiOrders}`
-            : `SQL injection safety probe triggered HTTP ${sqliRes.status()} on ${profile.routes.apiOrders}`,
+            : `SQL injection safety probe failed on ${profile.routes.apiOrders}`,
           description: `GET ${profile.routes.apiOrders}?q=... returned status=${sqliRes.status()}, crossTenantLeak=${sqliLeakedCrossTenant}.`,
           endpoint: profile.routes.apiOrders,
           selector: profile.selectors.searchEcho,
           stack_trace: `SQLiSafetyProbe at GET ${profile.routes.apiOrders}?q=... status=${sqliRes.status()} leak=${sqliLeakedCrossTenant}`,
+          evidence: { status: sqliRes.status(), cross_tenant_leak: sqliLeakedCrossTenant },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
           repro_curl: buildCurlRepro({
@@ -394,6 +411,7 @@ export async function runBoundarySafetyPersona(opts: {
       detail: msg,
     });
     defects.push({
+      code: 'BOUNDARY_PERSONA_ERROR',
       persona: 'boundary-safety',
       category: 'security',
       severity: 'high',
@@ -402,6 +420,7 @@ export async function runBoundarySafetyPersona(opts: {
       endpoint: profile.routes.orders,
       selector: 'main',
       stack_trace: err instanceof Error && err.stack ? err.stack : msg,
+      evidence: { error: msg },
       trace_id: traceCtx.traceId,
       traceparent: traceCtx.traceparent,
       repro_curl: buildCurlRepro({ method: 'GET', url: `${targetUrl}${profile.routes.orders}` }),

@@ -71,12 +71,14 @@ async def execute_api_suite(
                     persona="api-fuzzer",
                     category="reliability",
                     severity="high",
+                    code="API_SCHEMA_SUITE_ERROR",
                     title="Schema & stateful API checks failed unexpectedly",
                     description=str(exc),
                     endpoint=prof.routes.openapi,
                     stack_trace=repr(exc),
                     trace_id=trace_ctx.trace_id,
                     traceparent=trace_ctx.traceparent,
+                    evidence={"error": str(exc)},
                 )
             )
 
@@ -106,12 +108,14 @@ async def execute_api_suite(
                         persona="api-fuzzer",
                         category="reliability",
                         severity="high",
+                        code=f"API_{phase_name.upper()}_PHASE_ERROR",
                         title=f"API {phase_name} failed unexpectedly",
                         description=str(exc),
                         endpoint=endpoint,
                         stack_trace=repr(exc),
                         trace_id=trace_ctx.trace_id,
                         traceparent=trace_ctx.traceparent,
+                        evidence={"phase": phase_name, "error": str(exc)},
                     )
                 )
 
