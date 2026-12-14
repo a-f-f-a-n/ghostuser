@@ -85,7 +85,7 @@ export async function closeSharedBrowser(): Promise<void> {
 }
 
 const BALANCE_MUTATING_PERSONAS = new Set<PersonaName>(['subway-tunnel', 'race-auth']);
-const VITALS_SENSITIVE_PERSONAS = new Set<PersonaName>(['visual-stability']);
+const VITALS_SENSITIVE_PERSONAS = new Set<PersonaName>(['keyboard-a11y', 'visual-stability']);
 
 export function partitionPersonasForExecution(requested: PersonaName[]): {
   isolated: PersonaName[];

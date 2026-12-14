@@ -219,11 +219,11 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     expect(shouldAttachTraceparent('not-a-url', 'http://127.0.0.1:3000')).toBe(false);
   });
 
-  it('partitions vitals-sensitive visual-stability outside parallel and mutating pools', () => {
+  it('partitions vitals-sensitive personas outside parallel and mutating pools', () => {
     const { isolated, mutating, vitalsSensitive } = partitionPersonasForExecution(ALL_PERSONAS);
     expect(mutating).toEqual(['subway-tunnel', 'race-auth']);
-    expect(isolated).toEqual(['keyboard-a11y', 'boundary-safety']);
-    expect(vitalsSensitive).toEqual(['visual-stability']);
+    expect(isolated).toEqual(['boundary-safety']);
+    expect(vitalsSensitive).toEqual(['keyboard-a11y', 'visual-stability']);
   });
 
   it('does not fall back to domContentLoadedEventEnd and exposes Web Vitals observation flags', async () => {
