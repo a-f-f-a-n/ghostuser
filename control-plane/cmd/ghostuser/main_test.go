@@ -116,7 +116,7 @@ func TestRunReplayRestoresChaosAndForwardsManifest(t *testing.T) {
 func TestRunGateFailsClosedOnMissingOrCorruptBaseline(t *testing.T) {
 	tmpDir := t.TempDir()
 	apiRep := filepath.Join(tmpDir, "api.json")
-	if err := os.WriteFile(apiRep, []byte(`{"run_id":"r1","target_url":"http://x","status":"passed","steps":[],"defects":[]}`), 0o644); err != nil {
+	if err := os.WriteFile(apiRep, []byte(`{"run_id":"r1","target_url":"http://x","status":"passed","steps":[{"persona":"api-fuzzer","step_name":"contract","status":"passed","duration_ms":10}],"defects":[]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	mdOut := filepath.Join(tmpDir, "out.md")
@@ -396,6 +396,113 @@ func TestRunGateRejectsExportBaselineOnFailedRun(t *testing.T) {
 	}
 	if _, statErr := os.Stat(exportOut); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no baseline file written for failed run, statErr=%v", statErr)
+	}
+}
+
+func TestRunGateRejectsEmptyIncompleteAndMismatchedReports(t *testing.T) {
+	tmpDir := t.TempDir()
+	baseFile := filepath.Join(tmpDir, "baseline.json")
+	if err := os.WriteFile(baseFile, []byte(`[]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mdOut := filepath.Join(tmpDir, "out.md")
+	planOut := filepath.Join(tmpDir, "plan.md")
+
+	validAPI := `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"passed","steps":[{"persona":"api-fuzzer","step_name":"contract","status":"passed","duration_ms":10}],"defects":[]}`
+	validPersonas := `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"passed","results":[{"persona":"subway-tunnel","status":"passed","steps":[{"persona":"subway-tunnel","step_name":"load","status":"passed","duration_ms":12}],"defects":[]}]}`
+
+	validAPIPath := filepath.Join(tmpDir, "valid-api.json")
+	validPersonasPath := filepath.Join(tmpDir, "valid-personas.json")
+	if err := os.WriteFile(validAPIPath, []byte(validAPI), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(validPersonasPath, []byte(validPersonas), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badAPICases := map[string]string{
+		"empty-api-object":   `{}`,
+		"api-empty-steps":    `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"passed","steps":[]}`,
+		"api-invalid-status": `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"unknown","steps":[{"step_name":"contract","status":"passed"}]}`,
+	}
+	for name, content := range badAPICases {
+		p := filepath.Join(tmpDir, name+".json")
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runGate([]string{
+			"--api-report", p,
+			"--baseline", baseFile,
+			"--markdown-out", mdOut,
+			"--testplan-out", planOut,
+		}); err == nil {
+			t.Fatalf("expected runGate to reject %s", name)
+		}
+	}
+
+	badPersonaCases := map[string]string{
+		"empty-personas-object":   `{}`,
+		"personas-empty-results":  `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"passed","results":[]}`,
+		"personas-empty-steps":    `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"passed","results":[{"persona":"subway-tunnel","status":"passed","steps":[]}]}`,
+		"personas-invalid-status": `{"run_id":"run-1","target_url":"http://127.0.0.1:3000","status":"cancelled","results":[{"persona":"subway-tunnel","status":"passed","steps":[{"step_name":"s","status":"passed"}]}]}`,
+	}
+	for name, content := range badPersonaCases {
+		p := filepath.Join(tmpDir, name+".json")
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runGate([]string{
+			"--personas-report", p,
+			"--api-report", validAPIPath,
+			"--baseline", baseFile,
+			"--markdown-out", mdOut,
+			"--testplan-out", planOut,
+		}); err == nil {
+			t.Fatalf("expected runGate to reject %s", name)
+		}
+	}
+
+	mismatchRunIDPath := filepath.Join(tmpDir, "mismatch-runid-api.json")
+	if err := os.WriteFile(mismatchRunIDPath, []byte(`{"run_id":"run-other","target_url":"http://127.0.0.1:3000","status":"passed","steps":[{"step_name":"contract","status":"passed"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", validPersonasPath,
+		"--api-report", mismatchRunIDPath,
+		"--baseline", baseFile,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected runGate to reject mismatched run_id across reports")
+	}
+
+	mismatchTargetPath := filepath.Join(tmpDir, "mismatch-target-api.json")
+	if err := os.WriteFile(mismatchTargetPath, []byte(`{"run_id":"run-1","target_url":"http://127.0.0.1:4000","status":"passed","steps":[{"step_name":"contract","status":"passed"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", validPersonasPath,
+		"--api-report", mismatchTargetPath,
+		"--baseline", baseFile,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected runGate to reject mismatched target_url across reports")
+	}
+
+	// Trailing slash normalization on identical target_url + matching run_id must pass
+	trailingSlashAPI := filepath.Join(tmpDir, "trailing-slash-api.json")
+	if err := os.WriteFile(trailingSlashAPI, []byte(`{"run_id":"run-1","target_url":"http://127.0.0.1:3000/","status":"passed","steps":[{"step_name":"contract","status":"passed","duration_ms":10}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", validPersonasPath,
+		"--api-report", trailingSlashAPI,
+		"--baseline", baseFile,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err != nil {
+		t.Fatalf("expected matching valid reports (with trailing slash) to pass, got %v", err)
 	}
 }
 

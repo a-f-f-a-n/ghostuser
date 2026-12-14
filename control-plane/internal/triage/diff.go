@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/models"
@@ -86,6 +87,59 @@ func ValidateRunForBaseline(run models.RunRecord) error {
 			if st.Status != "passed" {
 				return fmt.Errorf("api-fuzzer step %q status is %q", st.StepName, st.Status)
 			}
+		}
+	}
+	return nil
+}
+
+func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
+	if resp.Status != "passed" && resp.Status != "failed" {
+		return fmt.Errorf("personas report has invalid status %q (expected \"passed\" or \"failed\")", resp.Status)
+	}
+	if strings.TrimSpace(resp.RunID) == "" {
+		return fmt.Errorf("personas report missing run_id")
+	}
+	if strings.TrimSpace(resp.TargetURL) == "" {
+		return fmt.Errorf("personas report missing target_url")
+	}
+	if len(resp.Results) == 0 {
+		return fmt.Errorf("personas report contains zero persona results")
+	}
+	for i, pr := range resp.Results {
+		if strings.TrimSpace(pr.Persona) == "" {
+			return fmt.Errorf("personas report entry %d missing persona name", i)
+		}
+		if pr.Status != "passed" && pr.Status != "failed" {
+			return fmt.Errorf("persona %q has invalid status %q (expected \"passed\" or \"failed\")", pr.Persona, pr.Status)
+		}
+		if len(pr.Steps) == 0 {
+			return fmt.Errorf("persona %q reported zero executed steps", pr.Persona)
+		}
+		for j, st := range pr.Steps {
+			if st.Status != "passed" && st.Status != "failed" {
+				return fmt.Errorf("persona %q step %d (%q) has invalid status %q", pr.Persona, j, st.StepName, st.Status)
+			}
+		}
+	}
+	return nil
+}
+
+func ValidateAPISuiteReport(resp models.APISuiteResponse) error {
+	if resp.Status != "passed" && resp.Status != "failed" {
+		return fmt.Errorf("api-fuzzer report has invalid status %q (expected \"passed\" or \"failed\")", resp.Status)
+	}
+	if strings.TrimSpace(resp.RunID) == "" {
+		return fmt.Errorf("api-fuzzer report missing run_id")
+	}
+	if strings.TrimSpace(resp.TargetURL) == "" {
+		return fmt.Errorf("api-fuzzer report missing target_url")
+	}
+	if len(resp.Steps) == 0 {
+		return fmt.Errorf("api-fuzzer report contains zero executed steps")
+	}
+	for i, st := range resp.Steps {
+		if st.Status != "passed" && st.Status != "failed" {
+			return fmt.Errorf("api-fuzzer step %d (%q) has invalid status %q", i, st.StepName, st.Status)
 		}
 	}
 	return nil
@@ -253,13 +307,24 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		report.Reasons = append(report.Reasons, fmt.Sprintf("%d new regression defect(s) vs main baseline", report.NewDefectsCount))
 	}
 
-	// 1b. Catch failed persona/API steps or statuses even if no DefectFinding was attached
+	// 1b. Catch failed/incomplete persona/API steps or statuses even if no DefectFinding was attached
 	for _, pr := range run.PersonaResults {
+		if pr.Status != "passed" && pr.Status != "failed" {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported invalid status %q", pr.Persona, pr.Status))
+		}
+		if len(pr.Steps) == 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("%s reported zero executed steps", pr.Persona))
+		}
 		hasFailedStep := false
 		for _, st := range pr.Steps {
+			if st.Status != "passed" && st.Status != "failed" {
+				report.Passed = false
+				report.Reasons = append(report.Reasons, fmt.Sprintf("%s step %q has invalid status %q", pr.Persona, st.StepName, st.Status))
+			}
 			if st.Status == "failed" {
 				hasFailedStep = true
-				break
 			}
 		}
 		if (pr.Status == "failed" || hasFailedStep) && len(pr.Defects) == 0 {
@@ -272,11 +337,22 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 			report.Passed = false
 			report.Reasons = append(report.Reasons, fmt.Sprintf("api-fuzzer reported invalid negative schema_drift_count (%d)", run.APIResult.SchemaDriftCount))
 		}
+		if run.APIResult.Status != "passed" && run.APIResult.Status != "failed" {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, fmt.Sprintf("api-fuzzer reported invalid status %q", run.APIResult.Status))
+		}
+		if len(run.APIResult.Steps) == 0 {
+			report.Passed = false
+			report.Reasons = append(report.Reasons, "api-fuzzer reported zero executed steps")
+		}
 		hasFailedStep := false
 		for _, st := range run.APIResult.Steps {
+			if st.Status != "passed" && st.Status != "failed" {
+				report.Passed = false
+				report.Reasons = append(report.Reasons, fmt.Sprintf("api-fuzzer step %q has invalid status %q", st.StepName, st.Status))
+			}
 			if st.Status == "failed" {
 				hasFailedStep = true
-				break
 			}
 		}
 		if (run.APIResult.Status == "failed" || hasFailedStep) && len(run.APIResult.Defects) == 0 {

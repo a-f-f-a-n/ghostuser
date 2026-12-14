@@ -505,3 +505,87 @@ func TestEvaluateGateCriticalSeverityFloor(t *testing.T) {
 		t.Fatalf("expected baselined low defect with passing steps to pass gate, got reasons: %v", lowReport.Reasons)
 	}
 }
+
+func TestValidateRunnerReportsAndIncompleteEvaluateGate(t *testing.T) {
+	if err := ValidatePersonasReport(models.PersonasRunnerResponse{}); err == nil {
+		t.Fatal("expected empty PersonasRunnerResponse to be rejected")
+	}
+	if err := ValidatePersonasReport(models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "passed",
+		Results:   []models.PersonaRunResult{},
+	}); err == nil {
+		t.Fatal("expected PersonasRunnerResponse with empty Results to be rejected")
+	}
+	if err := ValidatePersonasReport(models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{}},
+		},
+	}); err == nil {
+		t.Fatal("expected PersonaRunResult with zero steps to be rejected")
+	}
+	if err := ValidatePersonasReport(models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 10}}},
+		},
+	}); err != nil {
+		t.Fatalf("expected valid PersonasRunnerResponse to pass validation, got %v", err)
+	}
+
+	if err := ValidateAPISuiteReport(models.APISuiteResponse{}); err == nil {
+		t.Fatal("expected empty APISuiteResponse to be rejected")
+	}
+	if err := ValidateAPISuiteReport(models.APISuiteResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "unknown",
+		Steps:     []models.StepResult{{StepName: "fuzz", Status: "passed", DurationMs: 10}},
+	}); err == nil {
+		t.Fatal("expected invalid APISuiteResponse status to be rejected")
+	}
+	if err := ValidateAPISuiteReport(models.APISuiteResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "passed",
+		Steps:     []models.StepResult{},
+	}); err == nil {
+		t.Fatal("expected APISuiteResponse with empty Steps to be rejected")
+	}
+	if err := ValidateAPISuiteReport(models.APISuiteResponse{
+		RunID:     "r1",
+		TargetURL: "http://localhost:3000",
+		Status:    "passed",
+		Steps:     []models.StepResult{{StepName: "fuzz", Status: "passed", DurationMs: 10}},
+	}); err != nil {
+		t.Fatalf("expected valid APISuiteResponse to pass validation, got %v", err)
+	}
+
+	// EvaluateGate must fail closed if a persona or API suite has zero executed steps or unrecognized status
+	zeroStepRun := models.RunRecord{
+		ID: "pr-zero-steps",
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "visual-stability", Status: "passed", Steps: nil},
+		},
+		APIResult: &models.APISuiteResponse{Status: "passed", Steps: nil},
+	}
+	g := EvaluateGate(&zeroStepRun, nil)
+	if g.Passed {
+		t.Fatal("expected EvaluateGate to fail closed on zero executed steps")
+	}
+	badStatusRun := models.RunRecord{
+		ID: "pr-bad-status",
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "cancelled", Steps: []models.StepResult{{StepName: "s1", Status: "passed", DurationMs: 10}}},
+		},
+	}
+	if g2 := EvaluateGate(&badStatusRun, nil); g2.Passed {
+		t.Fatal("expected EvaluateGate to fail closed on unrecognized persona status")
+	}
+}

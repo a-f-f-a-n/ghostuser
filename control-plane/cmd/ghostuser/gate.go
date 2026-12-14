@@ -42,6 +42,14 @@ func runGate(args []string) error {
 
 	var allSteps []models.StepResult
 	var rawDefects []models.DefectFinding
+	var (
+		hasPersonas       bool
+		hasAPI            bool
+		personasRunID     string
+		personasTargetURL string
+		apiRunID          string
+		apiTargetURL      string
+	)
 
 	if *personasPath != "" {
 		raw, err := os.ReadFile(*personasPath)
@@ -52,6 +60,12 @@ func runGate(args []string) error {
 		if err := json.Unmarshal(raw, &prResp); err != nil {
 			return fmt.Errorf("parse personas report: %w", err)
 		}
+		if err := triage.ValidatePersonasReport(prResp); err != nil {
+			return fmt.Errorf("invalid personas report: %w", err)
+		}
+		hasPersonas = true
+		personasRunID = strings.TrimSpace(prResp.RunID)
+		personasTargetURL = strings.TrimRight(strings.TrimSpace(prResp.TargetURL), "/")
 		run.PersonaResults = prResp.Results
 		run.TraceID = prResp.TraceID
 		for _, pr := range prResp.Results {
@@ -80,6 +94,12 @@ func runGate(args []string) error {
 		if err := json.Unmarshal(raw, &apiResp); err != nil {
 			return fmt.Errorf("parse api report: %w", err)
 		}
+		if err := triage.ValidateAPISuiteReport(apiResp); err != nil {
+			return fmt.Errorf("invalid api report: %w", err)
+		}
+		hasAPI = true
+		apiRunID = strings.TrimSpace(apiResp.RunID)
+		apiTargetURL = strings.TrimRight(strings.TrimSpace(apiResp.TargetURL), "/")
 		run.APIResult = &apiResp
 		run.SchemaDrift = apiResp.SchemaDriftCount
 		if run.TraceID == "" {
@@ -91,6 +111,15 @@ func runGate(args []string) error {
 		allSteps = append(allSteps, apiResp.Steps...)
 		rawDefects = append(rawDefects, apiResp.Defects...)
 		run.DurationMs += apiResp.DurationMs
+	}
+
+	if hasPersonas && hasAPI {
+		if personasRunID != apiRunID {
+			return fmt.Errorf("mismatched run_id between personas report (%q) and api report (%q)", personasRunID, apiRunID)
+		}
+		if personasTargetURL != apiTargetURL {
+			return fmt.Errorf("mismatched target_url between personas report (%q) and api report (%q)", personasTargetURL, apiTargetURL)
+		}
 	}
 
 	run.Defects = triage.DeduplicateFindings(rawDefects)
