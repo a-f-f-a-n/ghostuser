@@ -124,13 +124,15 @@ export async function runBoundarySafetyPersona(opts: {
 
     // 2. Oversized payload + expired session cookie
     const t1 = Date.now();
-    const bigPayloadRes = await page.request.post(`${targetUrl}${profile.routes.apiOrders}`, {
-      headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
-      data: { title: 'Oversized', amount_cents: 500, notes: 'A'.repeat(20_000) },
-    });
-    const expiredCookieRes = await page.request.get(`${targetUrl}${profile.routes.apiOrders}`, {
-      headers: { Cookie: 'ns_session=expired_invalid_token_000', traceparent: traceCtx.traceparent },
-    });
+    const [bigPayloadRes, expiredCookieRes] = await Promise.all([
+      page.request.post(`${targetUrl}${profile.routes.apiOrders}`, {
+        headers: { Authorization: `Bearer ${auth.token}`, traceparent: traceCtx.traceparent },
+        data: { title: 'Oversized', amount_cents: 500, notes: 'A'.repeat(20_000) },
+      }),
+      page.request.get(`${targetUrl}${profile.routes.apiOrders}`, {
+        headers: { Cookie: 'ns_session=expired_invalid_token_000', traceparent: traceCtx.traceparent },
+      }),
+    ]);
 
     if (bigPayloadRes.status() >= 400 && bigPayloadRes.status() < 500 && expiredCookieRes.status() === 401) {
       steps.push({

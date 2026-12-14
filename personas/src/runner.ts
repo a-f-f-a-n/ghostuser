@@ -84,6 +84,8 @@ export async function closeSharedBrowser(): Promise<void> {
   }
 }
 
+const BALANCE_MUTATING_PERSONAS = new Set<PersonaName>(['subway-tunnel', 'race-auth']);
+
 export async function executePersonasRun(
   req: RunRequest,
   opts: { reuseBrowser?: boolean } = {},
@@ -96,54 +98,55 @@ export async function executePersonasRun(
 
   const ownBrowser = !opts.reuseBrowser;
   const browser = ownBrowser ? await launchBrowser() : await getOrLaunchSharedBrowser();
-  const results: PersonaRunResult[] = [];
+  const resultByPersona = new Map<PersonaName, PersonaRunResult>();
+  const spanPromises: Promise<void>[] = [];
 
-  try {
-    for (const persona of requested) {
-      const pStart = Date.now();
-      const replayForPersona =
-        req.replay_manifest && req.replay_manifest.persona === persona
-          ? req.replay_manifest
-          : undefined;
-      const commonOpts = {
-        browser,
-        runId: req.run_id,
-        targetUrl: req.target_url,
-        artifactsDir,
-        parentTraceparent: rootTrace.traceparent,
-        seed: req.seed ?? replayForPersona?.random_seed,
-        recordReplay: req.record_replay,
-        replayManifest: replayForPersona,
-      };
-      let res: PersonaRunResult;
-      switch (persona) {
-        case 'subway-tunnel':
-          res = await runSubwayTunnelPersona({
-            ...commonOpts,
-            mode: req.mode ?? replayForPersona?.environment.mode,
-          });
-          break;
-        case 'keyboard-a11y':
-          res = await runKeyboardA11yPersona(commonOpts);
-          break;
-        case 'boundary-safety':
-          res = await runBoundarySafetyPersona(commonOpts);
-          break;
-        case 'race-auth':
-          res = await runRaceAuthPersona(commonOpts);
-          break;
-        case 'visual-stability':
-          res = await runVisualStabilityPersona(commonOpts);
-          break;
-        default: {
-          const _exhaustive: never = persona;
-          throw new Error(`Unsupported persona: ${String(_exhaustive)}`);
-        }
+  const runSinglePersona = async (persona: PersonaName): Promise<void> => {
+    const pStart = Date.now();
+    const replayForPersona =
+      req.replay_manifest && req.replay_manifest.persona === persona
+        ? req.replay_manifest
+        : undefined;
+    const commonOpts = {
+      browser,
+      runId: req.run_id,
+      targetUrl: req.target_url,
+      artifactsDir,
+      parentTraceparent: rootTrace.traceparent,
+      seed: req.seed ?? replayForPersona?.random_seed,
+      recordReplay: req.record_replay,
+      replayManifest: replayForPersona,
+    };
+    let res: PersonaRunResult;
+    switch (persona) {
+      case 'subway-tunnel':
+        res = await runSubwayTunnelPersona({
+          ...commonOpts,
+          mode: req.mode ?? replayForPersona?.environment.mode,
+        });
+        break;
+      case 'keyboard-a11y':
+        res = await runKeyboardA11yPersona(commonOpts);
+        break;
+      case 'boundary-safety':
+        res = await runBoundarySafetyPersona(commonOpts);
+        break;
+      case 'race-auth':
+        res = await runRaceAuthPersona(commonOpts);
+        break;
+      case 'visual-stability':
+        res = await runVisualStabilityPersona(commonOpts);
+        break;
+      default: {
+        const _exhaustive: never = persona;
+        throw new Error(`Unsupported persona: ${String(_exhaustive)}`);
       }
-      results.push(res);
+    }
+    resultByPersona.set(persona, res);
 
-      const personaTrace = parseTraceparentExact(res.traceparent) ?? rootTrace;
-      await emitOtlpSpan({
+    const personaTrace = parseTraceparentExact(res.traceparent) ?? rootTrace;
+    spanPromises.push(
+      emitOtlpSpan({
         name: `persona.${persona}`,
         traceCtx: personaTrace,
         parentSpanId: personaTrace.spanId !== rootTrace.spanId ? rootTrace.spanId : undefined,
@@ -155,14 +158,44 @@ export async function executePersonasRun(
           'ghostuser.persona': persona,
           'ghostuser.defects_count': res.defects.length,
         },
+      }),
+    );
+  };
+
+  try {
+    const mutating = requested.filter((p) => BALANCE_MUTATING_PERSONAS.has(p));
+    const isolated = requested.filter((p) => !BALANCE_MUTATING_PERSONAS.has(p));
+
+    const runMutatingLane = async () => {
+      for (const persona of mutating) {
+        await runSinglePersona(persona);
+      }
+    };
+
+    const runIsolatedLane = async () => {
+      const concurrency = Math.min(3, isolated.length);
+      let nextIdx = 0;
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (nextIdx < isolated.length) {
+          const persona = isolated[nextIdx];
+          nextIdx += 1;
+          await runSinglePersona(persona);
+        }
       });
-    }
+      await Promise.all(workers);
+    };
+
+    await Promise.all([runMutatingLane(), runIsolatedLane()]);
   } finally {
+    await Promise.allSettled(spanPromises);
     if (ownBrowser) {
       await browser.close();
     }
   }
 
+  const results = requested
+    .map((p) => resultByPersona.get(p))
+    .filter((r): r is PersonaRunResult => r !== undefined);
   const anyFailed = results.some((r) => r.status === 'failed');
   return {
     run_id: req.run_id,
