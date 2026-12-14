@@ -232,3 +232,45 @@ func TestMemoryStoreReapStaleRuns(t *testing.T) {
 		t.Fatalf("expected 0 reaped on second call, got count=%d err=%v", again, err)
 	}
 }
+
+func TestMemoryStoreReplaceBaselinesAtomic(t *testing.T) {
+	st := NewMemoryStore()
+	defer st.Close()
+	ctx := context.Background()
+
+	if err := st.ReplaceBaselines(ctx, "main", nil); err == nil {
+		t.Fatal("expected empty ReplaceBaselines to fail")
+	}
+
+	if err := st.SaveBaseline(ctx, models.BaselineMetric{
+		Key: "persona:stale", Branch: "main", SourceRunID: "run-old", P95LatencyMs: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveBaseline(ctx, models.BaselineMetric{
+		Key: "persona:staging-keep", Branch: "staging", SourceRunID: "run-stage", P95LatencyMs: 80,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	next := []models.BaselineMetric{
+		{Key: "persona:visual-stability", SourceRunID: "run-new", P95LatencyMs: 120, KnownFingerprints: []string{"fp_1"}},
+		{Key: "suite:api-fuzzer", SourceRunID: "run-new", P95LatencyMs: 35},
+	}
+	if err := st.ReplaceBaselines(ctx, "main", next); err != nil {
+		t.Fatalf("ReplaceBaselines: %v", err)
+	}
+
+	mainGot, err := st.ListBaselines(ctx, "main")
+	if err != nil {
+		t.Fatalf("ListBaselines main: %v", err)
+	}
+	if len(mainGot) != 2 || mainGot[0].Key != "persona:visual-stability" || mainGot[1].Key != "suite:api-fuzzer" {
+		t.Fatalf("expected stale main key replaced atomically, got %+v", mainGot)
+	}
+
+	stagingGot, err := st.ListBaselines(ctx, "staging")
+	if err != nil || len(stagingGot) != 1 || stagingGot[0].Key != "persona:staging-keep" {
+		t.Fatalf("expected staging branch preserved untouched, got %+v err=%v", stagingGot, err)
+	}
+}

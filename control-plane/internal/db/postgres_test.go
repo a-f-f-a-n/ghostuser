@@ -131,6 +131,31 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("ListBaselines mismatch: %+v err=%v", baselines, err)
 	}
 
+	if err := pg.ReplaceBaselines(ctx, "main", nil); err == nil {
+		t.Fatal("expected ReplaceBaselines to reject empty slice")
+	}
+	if err := pg.SaveBaseline(ctx, models.BaselineMetric{
+		Key:         "persona:keep-staging",
+		Branch:      "staging",
+		SourceRunID: "pg-run-stage",
+	}); err != nil {
+		t.Fatalf("SaveBaseline staging: %v", err)
+	}
+	if err := pg.ReplaceBaselines(ctx, "main", []models.BaselineMetric{
+		{Key: "persona:visual-stability", SourceRunID: "pg-run-new", P95LatencyMs: 90, KnownFingerprints: []string{"fp_new"}},
+		{Key: "suite:api-fuzzer", SourceRunID: "pg-run-new", P95LatencyMs: 30},
+	}); err != nil {
+		t.Fatalf("ReplaceBaselines main: %v", err)
+	}
+	replacedMain, err := pg.ListBaselines(ctx, "main")
+	if err != nil || len(replacedMain) != 2 || replacedMain[0].Key != "persona:visual-stability" {
+		t.Fatalf("expected atomic main baseline replacement, got %+v err=%v", replacedMain, err)
+	}
+	stagingBase, err := pg.ListBaselines(ctx, "staging")
+	if err != nil || len(stagingBase) != 1 || stagingBase[0].Key != "persona:keep-staging" {
+		t.Fatalf("expected staging branch untouched, got %+v err=%v", stagingBase, err)
+	}
+
 	if err := pg.SaveRemediation(ctx, models.RemediationEvent{
 		ID:        "rem-pg-1",
 		Trigger:   "canary_3",

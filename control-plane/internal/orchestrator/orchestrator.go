@@ -357,10 +357,8 @@ func (o *Orchestrator) PromoteBaseline(ctx context.Context, runID, branch string
 		return nil, fmt.Errorf("%w: %v", ErrRunNotEligibleForBaseline, err)
 	}
 	baselines := triage.BuildBaselinesFromRun(run, branch)
-	for _, b := range baselines {
-		if err := o.store.SaveBaseline(ctx, b); err != nil {
-			return nil, err
-		}
+	if err := o.store.ReplaceBaselines(ctx, branch, baselines); err != nil {
+		return nil, err
 	}
 	if o.broker != nil {
 		o.broker.Publish("baseline-promoted", runID)

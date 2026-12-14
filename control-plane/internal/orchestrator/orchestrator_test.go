@@ -21,6 +21,7 @@ import (
 type failingBaselineStore struct {
 	*db.MemoryStore
 	listBaselinesErr error
+	replaceErr       error
 }
 
 func (f *failingBaselineStore) ListBaselines(ctx context.Context, branch string) ([]models.BaselineMetric, error) {
@@ -28,6 +29,13 @@ func (f *failingBaselineStore) ListBaselines(ctx context.Context, branch string)
 		return nil, f.listBaselinesErr
 	}
 	return f.MemoryStore.ListBaselines(ctx, branch)
+}
+
+func (f *failingBaselineStore) ReplaceBaselines(ctx context.Context, branch string, baselines []models.BaselineMetric) error {
+	if f.replaceErr != nil {
+		return f.replaceErr
+	}
+	return f.MemoryStore.ReplaceBaselines(ctx, branch, baselines)
 }
 
 func TestPruneOldArtifactsPreservesRecentAndBaselineRuns(t *testing.T) {
@@ -317,5 +325,63 @@ func TestTriggerRunFailsClosedOnBaselineLookupError(t *testing.T) {
 	}
 	if len(res.GateReport.Reasons) == 0 || !strings.Contains(res.GateReport.Reasons[0], "baseline lookup unavailable") {
 		t.Fatalf("expected baseline lookup unavailable reason first, got %v", res.GateReport.Reasons)
+	}
+}
+
+func TestPromoteBaselineUsesAtomicReplace(t *testing.T) {
+	ctx := context.Background()
+	baseStore := db.NewMemoryStore()
+	defer baseStore.Close()
+
+	// Seed an obsolete baseline key that must disappear when promoting a newer run.
+	if err := baseStore.SaveBaseline(ctx, models.BaselineMetric{
+		Key:         "persona:obsolete-persona",
+		Branch:      "main",
+		SourceRunID: "run-old",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	healthyRun := models.RunRecord{
+		ID:         "run-promote-ok",
+		Branch:     "main",
+		Status:     "passed",
+		GatePassed: true,
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "visual-stability",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "visual-stability", StepName: "load", Status: "passed", DurationMs: 40}},
+			},
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := baseStore.SaveRun(ctx, healthyRun); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped := &failingBaselineStore{MemoryStore: baseStore}
+	orch := New(config.Config{}, wrapped, nil, nil)
+
+	promoted, err := orch.PromoteBaseline(ctx, "run-promote-ok", "main")
+	if err != nil {
+		t.Fatalf("PromoteBaseline: %v", err)
+	}
+	if len(promoted) != 1 || promoted[0].Key != "persona:visual-stability" {
+		t.Fatalf("unexpected promoted baselines: %+v", promoted)
+	}
+
+	listed, err := baseStore.ListBaselines(ctx, "main")
+	if err != nil {
+		t.Fatalf("ListBaselines: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Key != "persona:visual-stability" {
+		t.Fatalf("expected obsolete key removed atomically, got %+v", listed)
+	}
+
+	// Error from ReplaceBaselines propagates cleanly.
+	wrapped.replaceErr = errors.New("tx aborted")
+	if _, err := orch.PromoteBaseline(ctx, "run-promote-ok", "main"); err == nil || !strings.Contains(err.Error(), "tx aborted") {
+		t.Fatalf("expected ReplaceBaselines error propagated, got %v", err)
 	}
 }
