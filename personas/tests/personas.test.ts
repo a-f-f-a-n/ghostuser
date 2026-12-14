@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { preparePersonaArtifacts, screenshotPathForIndex } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
+import { buildExpectedDefects, canonicalSha256 } from '../src/personas/shared';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
@@ -147,5 +148,46 @@ describe('GhostUser Personas Engine Unit Tests', () => {
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('computes order-independent SHA-256 hashes and extracts expected defects for replay v2.0', () => {
+    const hashA = canonicalSha256({
+      chaos_flags: { race_condition: false, idempotency_broken: true },
+      initial_balance_cents: 250000,
+    });
+    const hashB = canonicalSha256({
+      initial_balance_cents: 250000,
+      chaos_flags: { idempotency_broken: true, race_condition: false },
+    });
+    expect(hashA).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashA).toBe(hashB);
+
+    const summary = buildExpectedDefects([
+      {
+        persona: 'subway-tunnel',
+        category: 'idempotency',
+        severity: 'critical',
+        title: 'Duplicate balance deduction',
+        description: 'Duplicate debit',
+        endpoint: '/api/transfers',
+        selector: '#transfer-submit',
+        stack_trace: 'Double charge trace',
+        trace_id: 'abc',
+        traceparent: '00-abc-def-01',
+        repro_curl: 'curl ...',
+        repro_playwright: 'await page.click(...)',
+      },
+    ]);
+    expect(summary).toEqual([
+      {
+        persona: 'subway-tunnel',
+        category: 'idempotency',
+        severity: 'critical',
+        title: 'Duplicate balance deduction',
+        endpoint: '/api/transfers',
+        selector: '#transfer-submit',
+        stack_trace: 'Double charge trace',
+      },
+    ]);
   });
 });

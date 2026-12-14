@@ -145,3 +145,166 @@ func TestRunGateFailsClosedOnMissingOrCorruptBaseline(t *testing.T) {
 		t.Fatal("expected runGate to fail when neither --personas-report nor --api-report is provided")
 	}
 }
+
+func TestRunReplayVerifyMultiIterationFidelity(t *testing.T) {
+	tmpArt := t.TempDir()
+	runDir := filepath.Join(tmpArt, "run-v2")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var resetCount atomic.Int32
+	var chaosEnabled atomic.Bool
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/health":
+			_, _ = w.Write([]byte(`{"status":"ok","service":"northstar-ledger","version":"1.0.0"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/chaos/flags":
+			w.Header().Set("Content-Type", "application/json")
+			if chaosEnabled.Load() {
+				_, _ = w.Write([]byte(`{"idempotency_broken":true}`))
+			} else {
+				_, _ = w.Write([]byte(`{"idempotency_broken":false}`))
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/api/chaos/reset":
+			chaosEnabled.Store(false)
+			_, _ = w.Write([]byte(`{"idempotency_broken":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/reset-data":
+			resetCount.Add(1)
+			_, _ = w.Write([]byte(`{"status":"reset"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/chaos/flags":
+			var body map[string]bool
+			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+				chaosEnabled.Store(body["idempotency_broken"])
+			}
+			_, _ = w.Write([]byte(`{"idempotency_broken":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer targetSrv.Close()
+
+	var iterCall atomic.Int32
+	var failSecondIter atomic.Bool
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/run" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		n := iterCall.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if failSecondIter.Load() && n%2 == 0 {
+			_, _ = w.Write([]byte(`{"run_id":"rep","target_url":"` + targetSrv.URL + `","status":"passed","duration_ms":90,"trace_id":"t2","results":[{"persona":"subway-tunnel","status":"passed","duration_ms":90,"trace_id":"t2","traceparent":"00-t2-s2-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"passed","duration_ms":50}],"defects":[],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"run_id":"rep","target_url":"` + targetSrv.URL + `","status":"failed","duration_ms":110,"trace_id":"t1","results":[{"persona":"subway-tunnel","status":"failed","duration_ms":110,"trace_id":"t1","traceparent":"00-t1-s1-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"failed","duration_ms":70}],"defects":[{"persona":"subway-tunnel","category":"idempotency","severity":"critical","title":"Duplicate debit","endpoint":"/api/transfers","selector":"#transfer-submit","stack_trace":"double debit stack"}],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
+	}))
+	defer personasSrv.Close()
+
+	manifest := map[string]any{
+		"schema_version": "2.0",
+		"run_id":         "run-v2",
+		"persona":        "subway-tunnel",
+		"target_url":     targetSrv.URL,
+		"random_seed":    20261208,
+		"trace_id":       "35b3e744e6487963e0809966f8d6a3d6",
+		"traceparent":    "00-35b3e744e6487963e0809966f8d6a3d6-1111222233334444-01",
+		"application_version": map[string]any{
+			"service":         "northstar-ledger",
+			"version":         "1.0.0",
+			"personas_engine": "1.0.0",
+		},
+		"initial_test_state": map[string]any{
+			"initial_balance_cents": 250000,
+			"chaos_flags": map[string]bool{
+				"idempotency_broken": true,
+			},
+		},
+		"expected_defects": []map[string]any{
+			{
+				"persona":     "subway-tunnel",
+				"category":    "idempotency",
+				"severity":    "critical",
+				"title":       "Duplicate debit",
+				"endpoint":    "/api/transfers",
+				"selector":    "#transfer-submit",
+				"stack_trace": "double debit stack",
+			},
+		},
+		"browser_actions": []map[string]any{
+			{"seq": 0, "step_name": "login", "status": "passed", "duration_ms": 40},
+			{"seq": 1, "step_name": "double_submit", "status": "failed", "duration_ms": 70},
+		},
+		"environment": map[string]any{
+			"mode": "canary",
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(runDir, "subway-tunnel_replay.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: 3/3 matching iterations succeed
+	if err := runReplay([]string{
+		"--run-id", "run-v2",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--personas-url", personasSrv.URL,
+		"--verify",
+		"--iterations", "3",
+		"--min-success-rate", "1.0",
+	}); err != nil {
+		t.Fatalf("expected 3/3 --verify pass, got error: %v", err)
+	}
+	if got := resetCount.Load(); got != 3 {
+		t.Fatalf("expected /api/reset-data called 3 times across iterations, got %d", got)
+	}
+
+	// Case B: 1/2 matching fails with min-success-rate=0.8 and passes with 0.5
+	failSecondIter.Store(true)
+	iterCall.Store(0)
+	if err := runReplay([]string{
+		"--run-id", "run-v2",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--personas-url", personasSrv.URL,
+		"--verify",
+		"--iterations", "2",
+		"--min-success-rate", "0.8",
+	}); err == nil {
+		t.Fatal("expected 1/2 match with min-success-rate=0.8 to fail")
+	}
+
+	iterCall.Store(0)
+	if err := runReplay([]string{
+		"--run-id", "run-v2",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--personas-url", personasSrv.URL,
+		"--verify",
+		"--iterations", "2",
+		"--min-success-rate", "0.5",
+	}); err != nil {
+		t.Fatalf("expected 1/2 match with min-success-rate=0.5 to pass, got %v", err)
+	}
+
+	// Case C: invalid flag bounds fail fast
+	if err := runReplay([]string{
+		"--run-id", "run-v2",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--iterations", "0",
+	}); err == nil {
+		t.Fatal("expected --iterations 0 to fail")
+	}
+	if err := runReplay([]string{
+		"--run-id", "run-v2",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--min-success-rate", "1.5",
+	}); err == nil {
+		t.Fatal("expected --min-success-rate 1.5 to fail")
+	}
+}
+

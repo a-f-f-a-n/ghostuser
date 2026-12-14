@@ -45,6 +45,16 @@ export interface BrowserActionEntry {
   detail?: string;
 }
 
+export interface ExpectedDefectSummary {
+  persona: string;
+  category: DefectFinding['category'];
+  severity: Severity;
+  title: string;
+  endpoint: string;
+  selector: string;
+  stack_trace: string;
+}
+
 export interface ReplayManifest {
   schema_version: string;
   run_id: string;
@@ -62,6 +72,9 @@ export interface ReplayManifest {
     initial_balance_cents?: number;
     chaos_flags?: Record<string, boolean>;
   };
+  initial_state_hash?: string;
+  config_hash?: string;
+  expected_defects?: ExpectedDefectSummary[];
   network_fault_schedule: {
     cdp_latency_ms?: number;
     cdp_cpu_rate?: number;

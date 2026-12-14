@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Browser, BrowserContext, Page, Request } from 'playwright';
 import {
   type ConsoleRecord,
@@ -9,6 +10,7 @@ import { loadTargetProfile, type TargetProfile } from '../profile';
 import { parseOrCreateTraceContext, type TraceContext } from '../tracing';
 import type {
   DefectFinding,
+  ExpectedDefectSummary,
   FaultScheduleEntry,
   PersonaName,
   ReplayManifest,
@@ -17,6 +19,35 @@ import type {
   WebVitals,
 } from '../types';
 import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../vitals';
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item === undefined ? null : item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+export function canonicalSha256(value: unknown): string {
+  return crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+export function buildExpectedDefects(defects: DefectFinding[]): ExpectedDefectSummary[] {
+  return defects.map((d) => ({
+    persona: d.persona,
+    category: d.category,
+    severity: d.severity,
+    title: d.title,
+    endpoint: d.endpoint,
+    selector: d.selector,
+    stack_trace: d.stack_trace,
+  }));
+}
 
 export interface PersonaContextBundle {
   runId: string;
@@ -327,7 +358,7 @@ export async function finalizePersonaContext(
   let replayPath: string | undefined;
   if (bundle.defects.length > 0 || bundle.recordReplay) {
     const manifest: ReplayManifest = {
-      schema_version: '1.0',
+      schema_version: '2.0',
       run_id: bundle.runId,
       persona: bundle.persona,
       target_url: bundle.targetUrl,
@@ -339,6 +370,12 @@ export async function finalizePersonaContext(
         initial_balance_cents: bundle.initialState.initialBalanceCents,
         chaos_flags: bundle.initialState.chaosFlags,
       },
+      initial_state_hash: canonicalSha256({
+        initial_balance_cents: bundle.initialState.initialBalanceCents ?? null,
+        chaos_flags: bundle.initialState.chaosFlags ?? null,
+      }),
+      config_hash: canonicalSha256(bundle.profile),
+      expected_defects: buildExpectedDefects(bundle.defects),
       network_fault_schedule: {
         cdp_latency_ms: bundle.cdpConfig.latencyMs,
         cdp_cpu_rate: bundle.cdpConfig.cpuRate,
