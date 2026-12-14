@@ -120,3 +120,57 @@ func TestMemoryStoreBoundedRunsAndDefects(t *testing.T) {
 		t.Fatalf("expected runs capped at %d, got %d (err=%v)", maxMemoryRuns, cntRuns, err)
 	}
 }
+
+func TestMemoryStoreCircuitBreakerRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	defer st.Close()
+
+	if _, err := st.GetCircuitBreaker(ctx, "demo-target"); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing breaker, got %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 6, 0, 0, 0, time.UTC)
+	opened := now.Add(-1 * time.Minute)
+	expectedOpened := opened
+	rec := models.CircuitBreakerRecord{
+		Target:              "demo-target",
+		State:               "open",
+		FailureTimestamps:   []time.Time{opened},
+		ConsecutiveFailures: 3,
+		TotalRemediations:   3,
+		TotalBlocked:        1,
+		OpenedAt:            &opened,
+		LastOutcome:         "failure",
+		LastUpdatedAt:       now,
+	}
+	if err := st.SaveCircuitBreaker(ctx, rec); err != nil {
+		t.Fatalf("SaveCircuitBreaker: %v", err)
+	}
+
+	// Mutate caller slice/pointer to verify store isolation.
+	rec.FailureTimestamps[0] = now.Add(time.Hour)
+	*rec.OpenedAt = now.Add(time.Hour)
+
+	got, err := st.GetCircuitBreaker(ctx, "demo-target")
+	if err != nil {
+		t.Fatalf("GetCircuitBreaker: %v", err)
+	}
+	if got.State != "open" || len(got.FailureTimestamps) != 1 || !got.FailureTimestamps[0].Equal(expectedOpened) {
+		t.Fatalf("expected isolated failure timestamps [%v], got %+v", expectedOpened, got)
+	}
+	if got.OpenedAt == nil || !got.OpenedAt.Equal(expectedOpened) {
+		t.Fatalf("expected isolated OpenedAt %v, got %v", expectedOpened, got.OpenedAt)
+	}
+
+	// Mutating returned record must not affect stored record.
+	got.FailureTimestamps[0] = now.Add(2 * time.Hour)
+	*got.OpenedAt = now.Add(2 * time.Hour)
+	gotAgain, err := st.GetCircuitBreaker(ctx, "demo-target")
+	if err != nil {
+		t.Fatalf("second GetCircuitBreaker: %v", err)
+	}
+	if !gotAgain.FailureTimestamps[0].Equal(expectedOpened) || !gotAgain.OpenedAt.Equal(expectedOpened) {
+		t.Fatalf("stored breaker mutated through returned copy: %+v", gotAgain)
+	}
+}

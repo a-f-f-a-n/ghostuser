@@ -238,4 +238,59 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 			}
 		}
 	}
+
+	// 11. Remediation circuit breaker REST API lifecycle (GET -> check -> record -> 429 -> reset -> 200)
+	cbGetReq := httptest.NewRequest(http.MethodGet, "/api/v1/remediations/circuit-breaker?target=demo-target&max_failures=1", nil)
+	cbGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbGetRec, cbGetReq)
+	if cbGetRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on circuit breaker GET, got %d body=%s", cbGetRec.Code, cbGetRec.Body.String())
+	}
+
+	cbBadReq := httptest.NewRequest(http.MethodGet, "/api/v1/remediations/circuit-breaker?max_failures=0", nil)
+	cbBadRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbBadRec, cbBadReq)
+	if cbBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid max_failures=0, got %d", cbBadRec.Code)
+	}
+
+	cbChk1 := httptest.NewRequest(http.MethodPost, "/api/v1/remediations/circuit-breaker/check", strings.NewReader(`{"target":"demo-target","max_failures":1}`))
+	cbChk1.Header.Set("Content-Type", "application/json")
+	cbChk1Rec := httptest.NewRecorder()
+	handler.ServeHTTP(cbChk1Rec, cbChk1)
+	if cbChk1Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on closed breaker check, got %d", cbChk1Rec.Code)
+	}
+
+	cbRecord := httptest.NewRequest(http.MethodPost, "/api/v1/remediations/circuit-breaker/record", strings.NewReader(`{"target":"demo-target","outcome":"failure","max_failures":1,"cooldown_seconds":3600}`))
+	cbRecord.Header.Set("Content-Type", "application/json")
+	cbRecordRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbRecordRec, cbRecord)
+	if cbRecordRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on breaker record failure, got %d body=%s", cbRecordRec.Code, cbRecordRec.Body.String())
+	}
+
+	cbChk2 := httptest.NewRequest(http.MethodPost, "/api/v1/remediations/circuit-breaker/check", strings.NewReader(`{"target":"demo-target","max_failures":1,"cooldown_seconds":3600}`))
+	cbChk2.Header.Set("Content-Type", "application/json")
+	cbChk2Rec := httptest.NewRecorder()
+	handler.ServeHTTP(cbChk2Rec, cbChk2)
+	if cbChk2Rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 when circuit breaker is open, got %d body=%s", cbChk2Rec.Code, cbChk2Rec.Body.String())
+	}
+
+	cbReset := httptest.NewRequest(http.MethodPost, "/api/v1/remediations/circuit-breaker/reset", strings.NewReader(`{"target":"demo-target"}`))
+	cbReset.Header.Set("Content-Type", "application/json")
+	cbResetRec := httptest.NewRecorder()
+	handler.ServeHTTP(cbResetRec, cbReset)
+	if cbResetRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on breaker reset, got %d", cbResetRec.Code)
+	}
+
+	cbChk3 := httptest.NewRequest(http.MethodPost, "/api/v1/remediations/circuit-breaker/check", strings.NewReader(`{"target":"demo-target"}`))
+	cbChk3.Header.Set("Content-Type", "application/json")
+	cbChk3Rec := httptest.NewRecorder()
+	handler.ServeHTTP(cbChk3Rec, cbChk3)
+	if cbChk3Rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after breaker reset, got %d", cbChk3Rec.Code)
+	}
 }

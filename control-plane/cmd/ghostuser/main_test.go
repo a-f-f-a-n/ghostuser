@@ -2,12 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ghostuser/control-plane/internal/remediation"
 )
 
 func TestRunReplayRestoresChaosAndForwardsManifest(t *testing.T) {
@@ -305,6 +308,73 @@ func TestRunReplayVerifyMultiIterationFidelity(t *testing.T) {
 		"--min-success-rate", "1.5",
 	}); err == nil {
 		t.Fatal("expected --min-success-rate 1.5 to fail")
+	}
+}
+
+func TestRunRemediateCLI(t *testing.T) {
+	var sawStatus bool
+	var sawReset bool
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/remediations/circuit-breaker":
+			sawStatus = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"target":"demo-target","state":"closed","allowed":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/reset":
+			sawReset = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"target":"demo-target","state":"closed","allowed":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/canary/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"consecutive_failures":4,"last_trace_id":"cli-trace-1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/check":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"target":"demo-target","state":"open","allowed":false}`))
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/webhook/test-receiver" || r.URL.Path == "/api/v1/remediations"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cpSrv.Close()
+
+	// Unknown flag returns errInvalidArgs (mapped to exit code 2).
+	if err := runRemediate([]string{"--bogus-flag"}); err == nil || !errors.Is(err, errInvalidArgs) {
+		t.Fatalf("expected errInvalidArgs for unknown flag, got %v", err)
+	}
+
+	// Unexpected positional arg returns errInvalidArgs.
+	if err := runRemediate([]string{"extra-pos"}); err == nil || !errors.Is(err, errInvalidArgs) {
+		t.Fatalf("expected errInvalidArgs for extra arg, got %v", err)
+	}
+
+	// --status queries Control Plane circuit-breaker endpoint cleanly.
+	if err := runRemediate([]string{"--status", "--control-plane", cpSrv.URL}); err != nil {
+		t.Fatalf("expected --status to succeed, got %v", err)
+	}
+	if !sawStatus {
+		t.Fatal("expected --status to query GET /api/v1/remediations/circuit-breaker")
+	}
+
+	// --reset-breaker calls Control Plane reset endpoint cleanly.
+	if err := runRemediate([]string{"--reset-breaker", "--control-plane", cpSrv.URL}); err != nil {
+		t.Fatalf("expected --reset-breaker to succeed, got %v", err)
+	}
+	if !sawReset {
+		t.Fatal("expected --reset-breaker to call POST /api/v1/remediations/circuit-breaker/reset")
+	}
+
+	// --dry-run succeeds without mutating containers.
+	if err := runRemediate([]string{"--dry-run", "--control-plane", cpSrv.URL}); err != nil {
+		t.Fatalf("expected --dry-run to succeed, got %v", err)
+	}
+
+	// Open circuit returns remediation.ErrCircuitOpen (mapped to exit code 3).
+	if err := runRemediate([]string{"--control-plane", cpSrv.URL}); err == nil || !errors.Is(err, remediation.ErrCircuitOpen) {
+		t.Fatalf("expected remediation.ErrCircuitOpen, got %v", err)
 	}
 }
 

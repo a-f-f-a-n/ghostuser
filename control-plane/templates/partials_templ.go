@@ -955,7 +955,7 @@ func RemediationsPartial(events []models.RemediationEvent) templ.Component {
 			return templ_7745c5c3_Err
 		}
 		if len(events) == 0 {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 96, "<p class=\"mt-2 text-xs text-slate-500\">No remediation actions recorded yet. Run <code class=\"font-mono\">./runbooks/auto_remediate.sh</code> on threshold breach.</p>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 96, "<p class=\"mt-2 text-xs text-slate-500\">No remediation actions recorded yet. Run <code class=\"font-mono\">ghostuser remediate</code> or <code class=\"font-mono\">./runbooks/auto_remediate.sh</code> on threshold breach.</p>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}

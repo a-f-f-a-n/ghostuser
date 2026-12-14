@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/ghostuser/control-plane/internal/db"
 	"github.com/ghostuser/control-plane/internal/models"
 	"github.com/ghostuser/control-plane/internal/orchestrator"
+	"github.com/ghostuser/control-plane/internal/remediation"
 	"github.com/ghostuser/control-plane/internal/sse"
 	"github.com/ghostuser/control-plane/internal/telemetry"
 	"github.com/ghostuser/control-plane/internal/triage"
@@ -37,6 +39,7 @@ type Server struct {
 	store   db.Store
 	orch    *orchestrator.Orchestrator
 	canary  *canary.Scheduler
+	breaker *remediation.CircuitBreaker
 	metrics *telemetry.Metrics
 	broker  *sse.Broker
 
@@ -61,6 +64,7 @@ func NewServer(
 		store:           store,
 		orch:            orch,
 		canary:          sched,
+		breaker:         remediation.NewCircuitBreaker(remediation.NewStoreBackend(store)),
 		metrics:         metrics,
 		broker:          broker,
 		webhookMessages: make([]map[string]any, 0),
@@ -108,6 +112,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/chaos/reset", s.handleResetChaosAPI)
 	mux.HandleFunc("GET /api/v1/remediations", s.handleListRemediationsAPI)
 	mux.HandleFunc("POST /api/v1/remediations", s.handleCreateRemediationAPI)
+	mux.HandleFunc("GET /api/v1/remediations/circuit-breaker", s.handleGetCircuitBreakerAPI)
+	mux.HandleFunc("POST /api/v1/remediations/circuit-breaker/check", s.handleCheckCircuitBreakerAPI)
+	mux.HandleFunc("POST /api/v1/remediations/circuit-breaker/record", s.handleRecordCircuitBreakerAPI)
+	mux.HandleFunc("POST /api/v1/remediations/circuit-breaker/reset", s.handleResetCircuitBreakerAPI)
 	mux.HandleFunc("POST /api/v1/webhook/test-receiver", s.handleWebhookReceiver)
 	mux.HandleFunc("GET /api/v1/webhook/test-receiver", s.handleListWebhooks)
 
@@ -719,4 +727,155 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
 		log.Printf("json encode error: %v", err)
 	}
+}
+
+type breakerPolicyReq struct {
+	Target          string   `json:"target"`
+	Outcome         string   `json:"outcome,omitempty"`
+	MaxFailures     *int     `json:"max_failures,omitempty"`
+	WindowSeconds   *float64 `json:"window_seconds,omitempty"`
+	CooldownSeconds *float64 `json:"cooldown_seconds,omitempty"`
+}
+
+func buildBreakerPolicy(maxFailures *int, windowSec, cooldownSec *float64) (remediation.Policy, error) {
+	p := remediation.DefaultPolicy()
+	if maxFailures != nil {
+		p.MaxFailures = *maxFailures
+	}
+	if windowSec != nil {
+		p.Window = time.Duration(*windowSec * float64(time.Second))
+	}
+	if cooldownSec != nil {
+		p.Cooldown = time.Duration(*cooldownSec * float64(time.Second))
+	}
+	if err := remediation.ValidatePolicy(p); err != nil {
+		return remediation.Policy{}, err
+	}
+	return p, nil
+}
+
+func (s *Server) handleGetCircuitBreakerAPI(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	target := strings.TrimSpace(q.Get("target"))
+
+	var maxF *int
+	if q.Has("max_failures") {
+		v, err := strconv.Atoi(q.Get("max_failures"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_failures"})
+			return
+		}
+		maxF = &v
+	}
+	var winS *float64
+	if q.Has("window_seconds") {
+		v, err := strconv.ParseFloat(q.Get("window_seconds"), 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid window_seconds"})
+			return
+		}
+		winS = &v
+	}
+	var coolS *float64
+	if q.Has("cooldown_seconds") {
+		v, err := strconv.ParseFloat(q.Get("cooldown_seconds"), 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cooldown_seconds"})
+			return
+		}
+		coolS = &v
+	}
+
+	policy, err := buildBreakerPolicy(maxF, winS, coolS)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	view, err := s.breaker.Status(r.Context(), target, policy)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func decodeBreakerReq(w http.ResponseWriter, r *http.Request) (breakerPolicyReq, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var req breakerPolicyReq
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return req, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return req, nil
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func (s *Server) handleCheckCircuitBreakerAPI(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeBreakerReq(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	policy, err := buildBreakerPolicy(req.MaxFailures, req.WindowSeconds, req.CooldownSeconds)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	allowed, view, err := s.breaker.Check(r.Context(), strings.TrimSpace(req.Target), policy)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !allowed {
+		writeJSON(w, http.StatusTooManyRequests, view)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleRecordCircuitBreakerAPI(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeBreakerReq(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	policy, err := buildBreakerPolicy(req.MaxFailures, req.WindowSeconds, req.CooldownSeconds)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Outcome != "success" && req.Outcome != "failure" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "outcome must be 'success' or 'failure'"})
+		return
+	}
+	view, err := s.breaker.Record(r.Context(), strings.TrimSpace(req.Target), req.Outcome, policy)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleResetCircuitBreakerAPI(w http.ResponseWriter, r *http.Request) {
+	req, err := decodeBreakerReq(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	policy, err := buildBreakerPolicy(req.MaxFailures, req.WindowSeconds, req.CooldownSeconds)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	view, err := s.breaker.Reset(r.Context(), strings.TrimSpace(req.Target), policy)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }

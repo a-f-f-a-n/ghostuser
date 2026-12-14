@@ -55,7 +55,7 @@ jobs:
           uv run ruff check .
           uv run pytest -v
 
-      - name: Test SRE runbooks (Bash + Python)
+      - name: Test SRE runbooks (Bash + Go CLI)
         run: |
           bash -n runbooks/*.sh
           uv run --project api-suite --extra dev pytest -v runbooks/tests

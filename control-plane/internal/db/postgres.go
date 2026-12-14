@@ -356,3 +356,66 @@ func (p *PostgresStore) ListRemediations(ctx context.Context, limit int) ([]mode
 	}
 	return out, rows.Err()
 }
+
+func (p *PostgresStore) GetCircuitBreaker(ctx context.Context, target string) (models.CircuitBreakerRecord, error) {
+	var rec models.CircuitBreakerRecord
+	var tsRaw []byte
+	var openedAt *time.Time
+	var halfOpenSince *time.Time
+	err := p.pool.QueryRow(ctx, `
+		SELECT target, state, failure_timestamps, consecutive_failures, total_remediations,
+			total_blocked, opened_at, half_open_since, last_outcome, last_updated_at
+		FROM remediation_circuit_breakers
+		WHERE target = $1
+	`, target).Scan(
+		&rec.Target, &rec.State, &tsRaw, &rec.ConsecutiveFailures, &rec.TotalRemediations,
+		&rec.TotalBlocked, &openedAt, &halfOpenSince, &rec.LastOutcome, &rec.LastUpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return models.CircuitBreakerRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	rec.FailureTimestamps = make([]time.Time, 0)
+	if len(tsRaw) > 0 {
+		_ = json.Unmarshal(tsRaw, &rec.FailureTimestamps)
+	}
+	rec.OpenedAt = openedAt
+	rec.HalfOpenSince = halfOpenSince
+	return rec, nil
+}
+
+func (p *PostgresStore) SaveCircuitBreaker(ctx context.Context, rec models.CircuitBreakerRecord) error {
+	if rec.LastUpdatedAt.IsZero() {
+		rec.LastUpdatedAt = time.Now().UTC()
+	}
+	tsSlice := rec.FailureTimestamps
+	if tsSlice == nil {
+		tsSlice = make([]time.Time, 0)
+	}
+	tsRaw, err := json.Marshal(tsSlice)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO remediation_circuit_breakers (
+			target, state, failure_timestamps, consecutive_failures, total_remediations,
+			total_blocked, opened_at, half_open_since, last_outcome, last_updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (target) DO UPDATE SET
+			state = EXCLUDED.state,
+			failure_timestamps = EXCLUDED.failure_timestamps,
+			consecutive_failures = EXCLUDED.consecutive_failures,
+			total_remediations = EXCLUDED.total_remediations,
+			total_blocked = EXCLUDED.total_blocked,
+			opened_at = EXCLUDED.opened_at,
+			half_open_since = EXCLUDED.half_open_since,
+			last_outcome = EXCLUDED.last_outcome,
+			last_updated_at = EXCLUDED.last_updated_at
+	`,
+		rec.Target, rec.State, tsRaw, rec.ConsecutiveFailures, rec.TotalRemediations,
+		rec.TotalBlocked, rec.OpenedAt, rec.HalfOpenSince, rec.LastOutcome, rec.LastUpdatedAt,
+	)
+	return err
+}

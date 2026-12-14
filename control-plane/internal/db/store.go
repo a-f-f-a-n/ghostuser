@@ -33,6 +33,9 @@ type Store interface {
 
 	SaveRemediation(ctx context.Context, event models.RemediationEvent) error
 	ListRemediations(ctx context.Context, limit int) ([]models.RemediationEvent, error)
+
+	GetCircuitBreaker(ctx context.Context, target string) (models.CircuitBreakerRecord, error)
+	SaveCircuitBreaker(ctx context.Context, rec models.CircuitBreakerRecord) error
 	Close()
 }
 
@@ -42,6 +45,7 @@ type MemoryStore struct {
 	defects      map[string]models.DefectFinding
 	baselines    map[string]models.BaselineMetric
 	remediations []models.RemediationEvent
+	breakers     map[string]models.CircuitBreakerRecord
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -49,6 +53,7 @@ func NewMemoryStore() *MemoryStore {
 		runs:      make(map[string]models.RunRecord),
 		defects:   make(map[string]models.DefectFinding),
 		baselines: make(map[string]models.BaselineMetric),
+		breakers:  make(map[string]models.CircuitBreakerRecord),
 	}
 }
 
@@ -271,6 +276,41 @@ func (m *MemoryStore) ListRemediations(_ context.Context, limit int) ([]models.R
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func cloneBreakerRecord(rec models.CircuitBreakerRecord) models.CircuitBreakerRecord {
+	cp := rec
+	cp.FailureTimestamps = make([]time.Time, len(rec.FailureTimestamps))
+	copy(cp.FailureTimestamps, rec.FailureTimestamps)
+	if rec.OpenedAt != nil {
+		t := *rec.OpenedAt
+		cp.OpenedAt = &t
+	}
+	if rec.HalfOpenSince != nil {
+		t := *rec.HalfOpenSince
+		cp.HalfOpenSince = &t
+	}
+	return cp
+}
+
+func (m *MemoryStore) GetCircuitBreaker(_ context.Context, target string) (models.CircuitBreakerRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.breakers[target]
+	if !ok {
+		return models.CircuitBreakerRecord{}, ErrNotFound
+	}
+	return cloneBreakerRecord(rec), nil
+}
+
+func (m *MemoryStore) SaveCircuitBreaker(_ context.Context, rec models.CircuitBreakerRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rec.LastUpdatedAt.IsZero() {
+		rec.LastUpdatedAt = time.Now().UTC()
+	}
+	m.breakers[rec.Target] = cloneBreakerRecord(rec)
+	return nil
 }
 
 func (m *MemoryStore) Close() {}

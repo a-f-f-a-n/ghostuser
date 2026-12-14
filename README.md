@@ -25,7 +25,7 @@ flowchart LR
     PROM -- "scrape /metrics" --> TGT
     GRAF["Grafana (:3001)"] --> PROM
     GRAF --> JAE
-    RB["Bash + Python SRE Runbooks<br/>(Diagnostics · HMAC Alerts · Restart)"] --> CP
+    RB["Go Remediation CLI + Diagnostics Wrapper<br/>(ghostuser remediate · Diagnostics · Restart)"] --> CP
     RB --> TGT
 ```
 
@@ -38,9 +38,9 @@ flowchart LR
 | [`demo-target/`](demo-target/) | TypeScript + Express + OpenAPI 3.0.3 + OTel | **NorthStar Ledger** multi-tenant web + REST API target with 9 runtime toggleable chaos flags |
 | [`personas/`](personas/) | TypeScript + Playwright `1.65.2` + `@axe-core/playwright` | 5 autonomous behavioral chaos personas capturing `.zip` traces, `.har` logs, console JSON, and annotated screenshots |
 | [`api-suite/`](api-suite/) | Python 3.13 + `uv` + `schemathesis` 4.x + `httpx` | Stateful OpenAPI property-based fuzzing + OpenAPI metadata/`traceparent` contract checks + `401/403/429` security + parallel `Idempotency-Key` (`409` conflict) & race checks |
-| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`) with SHA-256 fingerprinting, fail-closed property-tested gate validation, and live triage UI |
+| [`control-plane/`](control-plane/) | Go + Templ + HTMX + Alpine.js + Tailwind CSS v4 + SSE + PostgreSQL 17 | Single `ghostuser` binary (`serve`, `canary`, `gate`, `replay`, `remediate`) with SHA-256 fingerprinting, fail-closed property-tested gate validation, Postgres circuit breaker, and live triage UI |
 | [`canary/`](canary/) | Go `ghostuser canary` | Scheduled synthetic SRE canary daemon triggering 60s probes and HMAC-SHA256 webhook alerts |
-| [`runbooks/`](runbooks/) | Bash + Python | Diagnostics capture, HMAC-SHA256 signed alerts, stateful remediation circuit breaker, container restart/rollback, and recovery verification |
+| [`runbooks/`](runbooks/) | Bash (`auto_remediate.sh` + `capture_diagnostics.sh`) | Thin shell wrapper around `ghostuser remediate` plus incident diagnostics bundle capture |
 | [`benchmarks/`](benchmarks/) | Python 3.12 | Automated chaos fault-detection benchmark suite measuring recall, precision, FPR/FNR, and MTTD across clean and faulted runs |
 | [`observability/`](observability/) | OpenTelemetry Collector + Jaeger + Prometheus + Grafana | Pre-wired distributed tracing, alert rules, and auto-provisioned `GhostUser Synthetic SRE` dashboard |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | GitHub Actions | Multi-language CI + PR preview gate posting deduplicated Markdown triage comments |
@@ -115,21 +115,25 @@ make benchmark
 
 ---
 
-## SRE Auto-Remediation Runbooks (`runbooks/`)
+## SRE Auto-Remediation (`ghostuser remediate` & `runbooks/`)
 
-When consecutive canary failures cross `CANARY_FAILURE_THRESHOLD` (`3` by default), run:
+When consecutive canary failures cross `CANARY_FAILURE_THRESHOLD` (`3` by default), run the Go remediation CLI (or the thin [`runbooks/auto_remediate.sh`](runbooks/auto_remediate.sh) wrapper):
 
 ```bash
+ghostuser remediate --target demo-target
+# or via thin shell wrapper / dry-run / status:
 ./runbooks/auto_remediate.sh
+ghostuser remediate --dry-run
+ghostuser remediate --status
 ```
 
-What the runbook automates:
+What `ghostuser remediate` automates:
 1. Queries `GET /api/v1/canary/status` to confirm `consecutive_failures >= FAILURE_THRESHOLD`.
-2. Checks [`runbooks/circuit_breaker.py`](runbooks/circuit_breaker.py) (`closed` -> `open` -> `half_open` with sliding failure window and cooldown); if open, emits `sre_remediation_circuit_open`, logs `outcome="circuit_open"`, and exits `3` to prevent restart loops (override intentionally with `--force`).
-3. Runs [`runbooks/capture_diagnostics.sh`](runbooks/capture_diagnostics.sh) to snapshot target `/api/health`, `/api/chaos/flags`, recent defects/traces, `docker logs`, and `docker stats`.
-4. Sends an **HMAC-SHA256 signed** (`X-GhostUser-Signature: sha256=<hex>`) incident alert via [`runbooks/webhook_alert.py`](runbooks/webhook_alert.py).
-5. Restarts the target container (`docker restart`) or rolls back to `ROLLBACK_IMAGE` if specified (supports `--reset-demo-chaos` for live demo verification).
-6. Runs [`runbooks/verify_recovery.py`](runbooks/verify_recovery.py) to trigger a fresh canary probe and verify healthy recovery, updates the circuit breaker outcome (`success`/`failure`), records the event via `POST /api/v1/remediations`, and sends a signed recovery (or escalation) alert.
+2. Checks the PostgreSQL-backed circuit breaker via `POST /api/v1/remediations/circuit-breaker/check` (`closed` -> `open` -> `half_open` with sliding failure window and cooldown); if open, emits `sre_remediation_circuit_open`, logs `outcome="circuit_open"`, and exits `3` to prevent restart loops (override intentionally with `--force`).
+3. Invokes [`runbooks/capture_diagnostics.sh`](runbooks/capture_diagnostics.sh) to snapshot target `/api/health`, `/api/chaos/flags`, recent defects/traces, `docker logs`, and `docker stats`.
+4. Sends an **HMAC-SHA256 signed** (`X-GhostUser-Signature: sha256=<hex>`) incident alert to the configured webhook receiver.
+5. Restarts the target container (`docker restart`) or rolls back to `--rollback-image` / `ROLLBACK_IMAGE` if specified (supports `--reset-demo-chaos` for live demo verification).
+6. Polls `POST /api/v1/canary/probe` to verify healthy recovery, updates the PostgreSQL circuit breaker via `POST /api/v1/remediations/circuit-breaker/record`, records the event via `POST /api/v1/remediations`, and sends a signed recovery (or escalation) alert.
 
 ---
 

@@ -76,3 +76,16 @@ CREATE INDEX IF NOT EXISTS idx_baselines_branch ON baselines (branch);
 
 ALTER TABLE defects ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';
 ALTER TABLE defects ADD COLUMN IF NOT EXISTS evidence JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS remediation_circuit_breakers (
+    target TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'closed',
+    failure_timestamps JSONB NOT NULL DEFAULT '[]'::jsonb,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    total_remediations INTEGER NOT NULL DEFAULT 0,
+    total_blocked INTEGER NOT NULL DEFAULT 0,
+    opened_at TIMESTAMPTZ,
+    half_open_since TIMESTAMPTZ,
+    last_outcome TEXT NOT NULL DEFAULT '',
+    last_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

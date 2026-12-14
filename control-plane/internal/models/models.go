@@ -196,3 +196,16 @@ type ChaosFlags struct {
 	Intermittent500           bool `json:"intermittent_500"`
 	XSSAndCSRFBypass          bool `json:"xss_and_csrf_bypass"`
 }
+
+type CircuitBreakerRecord struct {
+	Target              string      `json:"target"`
+	State               string      `json:"state"` // closed | open | half_open
+	FailureTimestamps   []time.Time `json:"failure_timestamps"`
+	ConsecutiveFailures int         `json:"consecutive_failures"`
+	TotalRemediations   int         `json:"total_remediations"`
+	TotalBlocked        int         `json:"total_blocked"`
+	OpenedAt            *time.Time  `json:"opened_at,omitempty"`
+	HalfOpenSince       *time.Time  `json:"half_open_since,omitempty"`
+	LastOutcome         string      `json:"last_outcome,omitempty"`
+	LastUpdatedAt       time.Time   `json:"last_updated_at"`
+}

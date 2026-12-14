@@ -1,0 +1,371 @@
+package remediation
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ghostuser/control-plane/internal/canary"
+	"github.com/ghostuser/control-plane/internal/db"
+)
+
+func TestCircuitBreakerStateTransitionsAndWindowPruning(t *testing.T) {
+	ctx := context.Background()
+	st := db.NewMemoryStore()
+	defer st.Close()
+
+	var now time.Time
+	setNow := func(unixSec int64) {
+		now = time.Unix(unixSec, 0).UTC()
+	}
+
+	cb := NewCircuitBreaker(NewStoreBackend(st)).WithClock(func() time.Time { return now })
+	policy := Policy{MaxFailures: 3, Window: 900 * time.Second, Cooldown: 300 * time.Second}
+
+	setNow(1000)
+	allowed, view, err := cb.Check(ctx, "demo-target", policy)
+	if err != nil || !allowed || view.State != "closed" {
+		t.Fatalf("expected closed allowed=true, got allowed=%v view=%+v err=%v", allowed, view, err)
+	}
+
+	// Failures below max_failures keep breaker closed.
+	setNow(1010)
+	v1, err := cb.Record(ctx, "demo-target", "failure", policy)
+	if err != nil || v1.State != "closed" || v1.FailuresInWindow != 1 || v1.ConsecutiveFailures != 1 {
+		t.Fatalf("unexpected v1: %+v err=%v", v1, err)
+	}
+	setNow(1020)
+	v2, _ := cb.Record(ctx, "demo-target", "failure", policy)
+	if v2.State != "closed" || v2.FailuresInWindow != 2 {
+		t.Fatalf("unexpected v2: %+v", v2)
+	}
+
+	// 3rd failure trips circuit to open.
+	setNow(1030)
+	v3, _ := cb.Record(ctx, "demo-target", "failure", policy)
+	if v3.State != "open" || v3.Allowed {
+		t.Fatalf("expected open after 3rd failure, got %+v", v3)
+	}
+
+	// Blocked during cooldown and increments total_blocked.
+	setNow(1200)
+	allowedBlock, vBlock, _ := cb.Check(ctx, "demo-target", policy)
+	if allowedBlock || vBlock.State != "open" || vBlock.TotalBlocked != 1 || vBlock.RetryAfterSeconds != 130 {
+		t.Fatalf("expected blocked with 130s retry, got allowed=%v view=%+v", allowedBlock, vBlock)
+	}
+
+	// Cooldown elapsed -> transitions to half_open and permits one probe.
+	setNow(1330)
+	allowedHalf, vHalf, _ := cb.Check(ctx, "demo-target", policy)
+	if !allowedHalf || vHalf.State != "half_open" {
+		t.Fatalf("expected half_open probe allowed, got allowed=%v view=%+v", allowedHalf, vHalf)
+	}
+
+	// Concurrent second caller during half_open cooldown is blocked (single-probe guard).
+	setNow(1340)
+	allowedDup, vDup, _ := cb.Check(ctx, "demo-target", policy)
+	if allowedDup || vDup.State != "half_open" || vDup.TotalBlocked != 2 {
+		t.Fatalf("expected half_open duplicate caller blocked, got allowed=%v view=%+v", allowedDup, vDup)
+	}
+
+	// Failure in half_open immediately re-opens circuit.
+	setNow(1350)
+	vReopen, _ := cb.Record(ctx, "demo-target", "failure", policy)
+	if vReopen.State != "open" {
+		t.Fatalf("expected immediate re-open on half_open failure, got %+v", vReopen)
+	}
+
+	// Another cooldown elapses -> half_open -> success resets back to closed.
+	setNow(1650)
+	allowedHalf2, vHalf2, _ := cb.Check(ctx, "demo-target", policy)
+	if !allowedHalf2 || vHalf2.State != "half_open" {
+		t.Fatalf("expected second half_open allowed, got allowed=%v view=%+v", allowedHalf2, vHalf2)
+	}
+	setNow(1660)
+	vClosed, _ := cb.Record(ctx, "demo-target", "success", policy)
+	if vClosed.State != "closed" || vClosed.FailuresInWindow != 0 || vClosed.ConsecutiveFailures != 0 {
+		t.Fatalf("expected closed reset on success, got %+v", vClosed)
+	}
+
+	// Sliding window pruning drops old failures outside Window.
+	winPolicy := Policy{MaxFailures: 2, Window: 60 * time.Second, Cooldown: 30 * time.Second}
+	setNow(2000)
+	_, _ = cb.Record(ctx, "win-target", "failure", winPolicy)
+	setNow(2090) // 90s > 60s window
+	vPruned, _ := cb.Record(ctx, "win-target", "failure", winPolicy)
+	if vPruned.State != "closed" || vPruned.FailuresInWindow != 1 {
+		t.Fatalf("expected stale timestamp pruned keeping closed (failures=1), got %+v", vPruned)
+	}
+
+	if err := ValidatePolicy(Policy{MaxFailures: 0, Window: time.Minute, Cooldown: time.Second}); err == nil {
+		t.Fatal("expected ValidatePolicy to reject MaxFailures=0")
+	}
+}
+
+func TestFileBackendAtomicWriteAndCorruptRecovery(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "nested", "cb.json")
+	cb := NewCircuitBreaker(NewFileBackend(path))
+	p := DefaultPolicy()
+
+	// Write corrupt JSON first -> Status/Check gracefully resets without error.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := cb.Status(ctx, "demo-target", p)
+	if err != nil || view.State != "closed" {
+		t.Fatalf("expected corrupt file recovery to closed, got view=%+v err=%v", view, err)
+	}
+	if _, err := cb.Record(ctx, "demo-target", "failure", Policy{MaxFailures: 1, Window: time.Minute, Cooldown: time.Minute}); err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat cb file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600, got %v", info.Mode().Perm())
+	}
+}
+
+func TestRemediatorFlows(t *testing.T) {
+	ctx := context.Background()
+	secret := "remed-secret-key"
+
+	var mu sync.Mutex
+	var webhooks []map[string]any
+	var webhookSigs []string
+	var webhookRaw [][]byte
+	var remediations []map[string]any
+	var consecutive atomic.Int64
+	var probeCalls atomic.Int64
+	var probePassAfter atomic.Int64
+	var gateFailProbe atomic.Bool
+	var apiKeySeen string
+
+	st := db.NewMemoryStore()
+	defer st.Close()
+	cb := NewCircuitBreaker(NewStoreBackend(st))
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/canary/status":
+			if k := r.Header.Get("X-API-Key"); k != "" {
+				mu.Lock()
+				apiKeySeen = k
+				mu.Unlock()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"consecutive_failures": consecutive.Load(),
+				"last_trace_id":        "trace-remed-123",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/canary/probe":
+			if k := r.Header.Get("X-API-Key"); k != "" {
+				mu.Lock()
+				apiKeySeen = k
+				mu.Unlock()
+			}
+			n := probeCalls.Add(1)
+			healthy := n >= probePassAfter.Load()
+			gatePassed := !gateFailProbe.Load()
+			status := "failed"
+			if healthy {
+				status = "passed"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"run": map[string]any{
+					"id":          "probe-run",
+					"status":      status,
+					"gate_passed": gatePassed,
+				},
+				"canary": map[string]any{
+					"healthy": healthy,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chaos/reset":
+			_ = json.NewEncoder(w).Encode(map[string]any{"reset": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			remediations = append(remediations, body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhook/test-receiver":
+			raw, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(raw, &payload)
+			mu.Lock()
+			webhooks = append(webhooks, payload)
+			webhookRaw = append(webhookRaw, raw)
+			webhookSigs = append(webhookSigs, r.Header.Get("X-GhostUser-Signature"))
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"accepted":true}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/remediations/circuit-breaker":
+			v, _ := cb.Status(r.Context(), "demo-target", Policy{MaxFailures: 1, Window: time.Minute, Cooldown: time.Hour})
+			_ = json.NewEncoder(w).Encode(v)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/check":
+			allowed, v, _ := cb.Check(r.Context(), "demo-target", Policy{MaxFailures: 1, Window: time.Minute, Cooldown: time.Hour})
+			if !allowed {
+				w.WriteHeader(http.StatusTooManyRequests)
+			}
+			_ = json.NewEncoder(w).Encode(v)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/record":
+			var body struct {
+				Outcome string `json:"outcome"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			v, _ := cb.Record(r.Context(), "demo-target", body.Outcome, Policy{MaxFailures: 1, Window: time.Minute, Cooldown: time.Hour})
+			_ = json.NewEncoder(w).Encode(v)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cpSrv.Close()
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer targetSrv.Close()
+
+	var dockerCmds []string
+	resetCaptured := func() {
+		mu.Lock()
+		webhooks = nil
+		webhookSigs = nil
+		webhookRaw = nil
+		remediations = nil
+		dockerCmds = nil
+		apiKeySeen = ""
+		mu.Unlock()
+		probeCalls.Store(0)
+	}
+
+	makeRem := func(dryRun bool) (*Remediator, *bytes.Buffer) {
+		var out, errOut bytes.Buffer
+		rem := NewRemediator(Options{
+			ControlPlaneURL:  cpSrv.URL,
+			TargetURL:        targetSrv.URL,
+			Target:           "demo-target",
+			TargetContainer:  "demo-container",
+			FailureThreshold: 3,
+			WebhookURL:       cpSrv.URL + "/api/v1/webhook/test-receiver",
+			WebhookSecret:    secret,
+			APIKey:           "cp-secret",
+			Policy:           Policy{MaxFailures: 1, Window: time.Minute, Cooldown: time.Hour},
+			DryRun:           dryRun,
+			VerifyAttempts:   2,
+			VerifyDelay:      time.Millisecond,
+			HealthTimeout:    2 * time.Second,
+		})
+		rem.Out = &out
+		rem.ErrOut = &errOut
+		rem.Sleep = func(context.Context, time.Duration) error { return nil }
+		rem.CaptureDiagnostics = func(context.Context, Options) (string, error) { return "/tmp/bundle-1", nil }
+		rem.ExecCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			dockerCmds = append(dockerCmds, name+" "+strings.Join(args, " "))
+			mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return rem, &out
+	}
+
+	// 1. Below threshold -> noop
+	consecutive.Store(1)
+	rem, _ := makeRem(false)
+	res, err := rem.Run(ctx)
+	if err != nil || res.Outcome != "noop" {
+		t.Fatalf("expected noop below threshold, got res=%+v err=%v", res, err)
+	}
+
+	// 2. Dry-run prints DRY-RUN and valid sha256= without calling docker
+	resetCaptured()
+	remDry, dryOut := makeRem(true)
+	res, err = remDry.Run(ctx)
+	if err != nil || res.Outcome != "dry_run" {
+		t.Fatalf("expected dry_run outcome, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(dryOut.String(), "DRY-RUN") || !strings.Contains(dryOut.String(), "sha256=") {
+		t.Fatalf("dry-run output missing DRY-RUN or sha256=: %s", dryOut.String())
+	}
+	if len(dockerCmds) != 0 {
+		t.Fatalf("dry-run should not invoke docker: %v", dockerCmds)
+	}
+
+	// 3. Recovery fails (gate_passed=false rejects probe) -> escalates and trips circuit breaker (MaxFailures=1)
+	resetCaptured()
+	consecutive.Store(4)
+	gateFailProbe.Store(true)
+	probePassAfter.Store(1)
+	remFail, _ := makeRem(false)
+	res, err = remFail.Run(ctx)
+	if err == nil || res.Outcome != "escalated" {
+		t.Fatalf("expected escalation error, got res=%+v err=%v", res, err)
+	}
+	if apiKeySeen != "cp-secret" {
+		t.Fatalf("expected X-API-Key forwarded, got %q", apiKeySeen)
+	}
+	if len(dockerCmds) != 1 || dockerCmds[0] != "docker restart demo-container" {
+		t.Fatalf("expected docker restart, got %v", dockerCmds)
+	}
+	if len(remediations) != 1 || remediations[0]["outcome"] != "escalated" {
+		t.Fatalf("expected escalated remediation recorded, got %+v", remediations)
+	}
+	if len(webhooks) != 2 || webhooks[1]["event"] != "sre_remediation_escalated" {
+		t.Fatalf("expected triggered+escalated webhooks, got %+v", webhooks)
+	}
+
+	// 4. Subsequent attempt suppressed by open circuit breaker -> ErrCircuitOpen, signed alert, no docker
+	resetCaptured()
+	remOpen, openOut := makeRem(false)
+	res, err = remOpen.Run(ctx)
+	if !errors.Is(err, ErrCircuitOpen) || res.Outcome != "circuit_open" {
+		t.Fatalf("expected ErrCircuitOpen, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(openOut.String(), "Circuit breaker is OPEN") || len(dockerCmds) != 0 {
+		t.Fatalf("expected circuit open suppression without docker, out=%s cmds=%v", openOut.String(), dockerCmds)
+	}
+	if len(remediations) != 1 || remediations[0]["action"] != "suppressed_by_circuit_breaker" {
+		t.Fatalf("expected suppression logged, got %+v", remediations)
+	}
+	if len(webhooks) != 1 || webhooks[0]["event"] != "sre_remediation_circuit_open" ||
+		!canary.VerifySignature(webhookRaw[0], secret, webhookSigs[0]) {
+		t.Fatalf("expected valid signed sre_remediation_circuit_open webhook, got %+v", webhooks)
+	}
+
+	// 5. Force bypass + retry probe (1st fails, 2nd succeeds) -> recovers and closes breaker
+	resetCaptured()
+	gateFailProbe.Store(false)
+	probePassAfter.Store(2)
+	remForce, _ := makeRem(false)
+	remForce.Opts.Force = true
+	res, err = remForce.Run(ctx)
+	if err != nil || res.Outcome != "recovered" {
+		t.Fatalf("expected forced recovery to succeed on 2nd probe, got res=%+v err=%v", res, err)
+	}
+	if probeCalls.Load() != 2 || len(remediations) != 1 || remediations[0]["outcome"] != "recovered" {
+		t.Fatalf("expected 2 probes & recovered record, probes=%d rems=%+v", probeCalls.Load(), remediations)
+	}
+}
