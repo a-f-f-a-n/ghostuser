@@ -2,8 +2,12 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,5 +63,130 @@ func TestPruneOldArtifactsPreservesRecentAndBaselineRuns(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tmpDir, "run-002")); !os.IsNotExist(err) {
 		t.Fatalf("expected run-002 artifact dir to be pruned, got err=%v", err)
+	}
+}
+
+func TestTriggerRunFullFlowAndRunnerErrors(t *testing.T) {
+	ctx := context.Background()
+	var resetCalls atomic.Int32
+	var apiFail atomic.Bool
+	var targetURL string
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/reset-data" {
+			resetCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"reset":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer targetSrv.Close()
+	targetURL = targetSrv.URL
+
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/run" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.PersonasRunnerResponse{
+			RunID:      runID,
+			TargetURL:  targetURL,
+			Status:     "passed",
+			DurationMs: 42,
+			TraceID:    "0123456789abcdef0123456789abcdef",
+			Results: []models.PersonaRunResult{
+				{
+					Persona:    "subway-tunnel",
+					Status:     "passed",
+					DurationMs: 25,
+					Steps:      []models.StepResult{{Persona: "subway-tunnel", StepName: "transfer", Status: "passed", DurationMs: 25}},
+				},
+			},
+		})
+	}))
+	defer personasSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/run" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if apiFail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("api runner crashed"))
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.APISuiteResponse{
+			RunID:      runID,
+			TargetURL:  targetURL,
+			Status:     "passed",
+			DurationMs: 30,
+			TraceID:    "0123456789abcdef0123456789abcdef",
+			Steps:      []models.StepResult{{Persona: "api-fuzzer", StepName: "openapi_crud", Status: "passed", DurationMs: 18}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	// 1. Happy path with AllowTargetResetData=true resets target once and passes
+	store := db.NewMemoryStore()
+	defer store.Close()
+	cfg := config.Config{
+		TargetURL:              targetURL,
+		PersonasURL:            personasSrv.URL,
+		APISuiteURL:            apiSrv.URL,
+		ArtifactsDir:           t.TempDir(),
+		ArtifactsRetentionRuns: 10,
+		AllowTargetResetData:   true,
+	}
+	orch := New(cfg, store, nil, nil)
+	res1, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil {
+		t.Fatalf("TriggerRun failed: %v", err)
+	}
+	if resetCalls.Load() != 1 {
+		t.Fatalf("expected /api/reset-data called once when AllowTargetResetData=true, got %d", resetCalls.Load())
+	}
+	if res1.Status != "passed" || !res1.GatePassed {
+		t.Fatalf("expected passed run and gate, got status=%q gate=%v reasons=%v", res1.Status, res1.GatePassed, res1.GateReport.Reasons)
+	}
+	persisted, err := store.GetRun(ctx, res1.ID)
+	if err != nil || persisted.Status != "passed" {
+		t.Fatalf("expected run persisted in store, got %+v err=%v", persisted, err)
+	}
+
+	// 2. AllowTargetResetData=false must not call /api/reset-data
+	resetCalls.Store(0)
+	cfgNoReset := cfg
+	cfgNoReset.AllowTargetResetData = false
+	orchNoReset := New(cfgNoReset, store, nil, nil)
+	res2, err := orchNoReset.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeCanary})
+	if err != nil {
+		t.Fatalf("TriggerRun no-reset failed: %v", err)
+	}
+	if resetCalls.Load() != 0 {
+		t.Fatalf("expected 0 /api/reset-data calls when AllowTargetResetData=false, got %d", resetCalls.Load())
+	}
+	if res2.Status != "passed" || !res2.GatePassed {
+		t.Fatalf("expected passed canary run, got %+v", res2)
+	}
+
+	// 3. Runner HTTP 500 produces critical reliability defect and fails gate closed
+	apiFail.Store(true)
+	res3, err := orchNoReset.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil {
+		t.Fatalf("TriggerRun on runner 500 returned error instead of recording failure: %v", err)
+	}
+	if res3.Status != "failed" || res3.GatePassed || len(res3.Defects) == 0 {
+		t.Fatalf("expected failed run & gate on api-fuzzer 500, got %+v", res3)
+	}
+	if res3.Defects[0].Persona != "api-fuzzer" || res3.Defects[0].Severity != "critical" {
+		t.Fatalf("expected critical api-fuzzer reliability defect, got %+v", res3.Defects[0])
 	}
 }

@@ -13,6 +13,20 @@ jobs:
   lint-and-unit-tests:
     name: Unit, Lint & Contract Tests (Go / TS / Python / Bash)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ghostuser
+          POSTGRES_PASSWORD: ghostuser
+          POSTGRES_DB: ghostuser_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ghostuser -d ghostuser_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
 
@@ -67,6 +81,8 @@ jobs:
 
       - name: Test Go Control Plane (Tailwind v4 + Templ + race)
         working-directory: control-plane
+        env:
+          TEST_DATABASE_URL: postgres://ghostuser:ghostuser@127.0.0.1:5432/ghostuser_test?sslmode=disable
         run: |
           npm ci
           npm run css
