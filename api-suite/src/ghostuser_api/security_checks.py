@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 
 import httpx
@@ -25,11 +26,13 @@ async def run_security_checks(
     # 1. Unauthenticated 401 enforcement (fresh cookie-less client)
     t0 = time.monotonic()
     async with httpx.AsyncClient(timeout=10.0) as anon_client:
-        unauth_orders = await anon_client.get(
-            f"{target_url}{prof.routes.api_orders}", headers={"traceparent": trace_ctx.traceparent}
-        )
-        unauth_transfers = await anon_client.get(
-            f"{target_url}{prof.routes.api_transfers}", headers={"traceparent": trace_ctx.traceparent}
+        unauth_orders, unauth_transfers = await asyncio.gather(
+            anon_client.get(
+                f"{target_url}{prof.routes.api_orders}", headers={"traceparent": trace_ctx.traceparent}
+            ),
+            anon_client.get(
+                f"{target_url}{prof.routes.api_transfers}", headers={"traceparent": trace_ctx.traceparent}
+            ),
         )
     ok_401 = unauth_orders.status_code == 401 and unauth_transfers.status_code == 401
     steps.append(
@@ -66,11 +69,13 @@ async def run_security_checks(
     # 2. Cross-tenant IDOR 403/404 enforcement
     t1 = time.monotonic()
     idor_id = prof.idor.cross_tenant_order_id
-    idor_get = await client.get(f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers)
-    idor_patch = await client.patch(
-        f"{target_url}{prof.routes.api_orders}/{idor_id}",
-        json={"notes": "cross-tenant probe"},
-        headers=headers,
+    idor_get, idor_patch = await asyncio.gather(
+        client.get(f"{target_url}{prof.routes.api_orders}/{idor_id}", headers=headers),
+        client.patch(
+            f"{target_url}{prof.routes.api_orders}/{idor_id}",
+            json={"notes": "cross-tenant probe"},
+            headers=headers,
+        ),
     )
     ok_idor = idor_get.status_code in (403, 404) and idor_patch.status_code in (403, 404)
     steps.append(
@@ -121,10 +126,15 @@ async def run_security_checks(
         ("status=INVALID", {"status": "INVALID"}, 400),
         ("q_sqli", {"q": "' OR '1'='1"}, 200),
     ]
+    boundary_resps = await asyncio.gather(
+        *[
+            client.get(f"{target_url}{prof.routes.api_orders}", params=params, headers=headers)
+            for _, params, _ in boundary_cases
+        ]
+    )
     boundary_failures: list[str] = []
     sqli_leaked = False
-    for label, params, expected in boundary_cases:
-        resp = await client.get(f"{target_url}{prof.routes.api_orders}", params=params, headers=headers)
+    for (label, _, expected), resp in zip(boundary_cases, boundary_resps, strict=True):
         bad_400 = expected == 400 and resp.status_code != 400
         bad_200 = expected == 200 and resp.status_code != 200
         if resp.status_code >= 500 or bad_400 or bad_200:
