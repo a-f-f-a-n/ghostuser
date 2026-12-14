@@ -566,3 +566,38 @@ func TestRunGateRejectsFailedStepWithKnownBaselineDefect(t *testing.T) {
 	}
 }
 
+func TestRunGateRejectsFailedAggregatePersonasReport(t *testing.T) {
+	tmpDir := t.TempDir()
+	mdOut := filepath.Join(tmpDir, "out.md")
+	planOut := filepath.Join(tmpDir, "plan.md")
+
+	// H2 exact repro: aggregate status is "failed" while child persona and step report "passed"
+	failedAggPath := filepath.Join(tmpDir, "personas-failed-agg.json")
+	failedAgg := `{"run_id":"run-h2","target_url":"http://127.0.0.1:3000","status":"failed","results":[{"persona":"subway-tunnel","status":"passed","steps":[{"persona":"subway-tunnel","step_name":"load","status":"passed","duration_ms":12}],"defects":[]}]}`
+	if err := os.WriteFile(failedAggPath, []byte(failedAgg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", failedAggPath,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected runGate to fail closed when aggregate personas status is \"failed\"")
+	}
+
+	// Passing aggregate wrapping a failed child persona must also fail validation
+	inconsistentPath := filepath.Join(tmpDir, "personas-inconsistent.json")
+	inconsistent := `{"run_id":"run-h2b","target_url":"http://127.0.0.1:3000","status":"passed","results":[{"persona":"subway-tunnel","status":"failed","steps":[{"persona":"subway-tunnel","step_name":"load","status":"failed","duration_ms":12}],"defects":[]}]}`
+	if err := os.WriteFile(inconsistentPath, []byte(inconsistent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", inconsistentPath,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected runGate to reject passed aggregate wrapping a failed child persona")
+	}
+}
+
+

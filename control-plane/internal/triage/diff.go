@@ -117,12 +117,21 @@ func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
 	if len(resp.Results) == 0 {
 		return fmt.Errorf("personas report contains zero persona results")
 	}
+	seen := make(map[string]bool, len(resp.Results))
 	for i, pr := range resp.Results {
-		if strings.TrimSpace(pr.Persona) == "" {
+		name := strings.TrimSpace(pr.Persona)
+		if name == "" {
 			return fmt.Errorf("personas report entry %d missing persona name", i)
 		}
+		if seen[name] {
+			return fmt.Errorf("personas report contains duplicate persona %q", name)
+		}
+		seen[name] = true
 		if pr.Status != "passed" && pr.Status != "failed" {
 			return fmt.Errorf("persona %q has invalid status %q (expected \"passed\" or \"failed\")", pr.Persona, pr.Status)
+		}
+		if resp.Status == "passed" && pr.Status == "failed" {
+			return fmt.Errorf("personas report reported status \"passed\" despite failed persona %q", pr.Persona)
 		}
 		if len(pr.Steps) == 0 {
 			return fmt.Errorf("persona %q reported zero executed steps", pr.Persona)
@@ -130,6 +139,9 @@ func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
 		for j, st := range pr.Steps {
 			if st.Status != "passed" && st.Status != "failed" {
 				return fmt.Errorf("persona %q step %d (%q) has invalid status %q", pr.Persona, j, st.StepName, st.Status)
+			}
+			if pr.Status == "passed" && st.Status == "failed" {
+				return fmt.Errorf("persona %q reported status \"passed\" despite failed step %q", pr.Persona, st.StepName)
 			}
 		}
 	}
@@ -148,11 +160,7 @@ func ValidatePersonasReportForRun(resp models.PersonasRunnerResponse, expectedRu
 	}
 	seen := make(map[string]bool, len(resp.Results))
 	for _, pr := range resp.Results {
-		name := strings.TrimSpace(pr.Persona)
-		if seen[name] {
-			return fmt.Errorf("personas report contains duplicate persona %q", name)
-		}
-		seen[name] = true
+		seen[strings.TrimSpace(pr.Persona)] = true
 	}
 	for _, exp := range expectedPersonas {
 		name := strings.TrimSpace(exp)
@@ -182,6 +190,9 @@ func ValidateAPISuiteReport(resp models.APISuiteResponse) error {
 	for i, st := range resp.Steps {
 		if st.Status != "passed" && st.Status != "failed" {
 			return fmt.Errorf("api-fuzzer step %d (%q) has invalid status %q", i, st.StepName, st.Status)
+		}
+		if resp.Status == "passed" && st.Status == "failed" {
+			return fmt.Errorf("api-fuzzer report reported status \"passed\" despite failed step %q", st.StepName)
 		}
 	}
 	return nil

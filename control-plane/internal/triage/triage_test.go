@@ -681,3 +681,57 @@ func TestEvaluateGateLCPNoiseFloor(t *testing.T) {
 		t.Fatal("expected LCP > 2500ms to fail absolute budget even without baseline")
 	}
 }
+
+func TestValidateReportStatusConsistencyAndDuplicates(t *testing.T) {
+	// Duplicate persona rejected
+	dupResp := models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "s1", Status: "passed"}}},
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "s2", Status: "passed"}}},
+		},
+	}
+	if err := ValidatePersonasReport(dupResp); err == nil {
+		t.Fatal("expected ValidatePersonasReport to reject duplicate persona")
+	}
+
+	// Aggregate status "passed" with failed persona rejected
+	inconsistentPersona := models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "failed", Steps: []models.StepResult{{StepName: "s1", Status: "failed"}}},
+		},
+	}
+	if err := ValidatePersonasReport(inconsistentPersona); err == nil {
+		t.Fatal("expected ValidatePersonasReport to reject passed aggregate with failed persona")
+	}
+
+	// Persona status "passed" with failed step rejected
+	inconsistentStep := models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "s1", Status: "failed"}}},
+		},
+	}
+	if err := ValidatePersonasReport(inconsistentStep); err == nil {
+		t.Fatal("expected ValidatePersonasReport to reject passed persona with failed step")
+	}
+
+	// API report status "passed" with failed step rejected
+	inconsistentAPI := models.APISuiteResponse{
+		RunID:     "r1",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Steps:     []models.StepResult{{StepName: "contract", Status: "failed"}},
+	}
+	if err := ValidateAPISuiteReport(inconsistentAPI); err == nil {
+		t.Fatal("expected ValidateAPISuiteReport to reject passed aggregate with failed step")
+	}
+}
+

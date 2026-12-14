@@ -256,6 +256,8 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer persistCancel()
 
+	personasAggregateFailed := pResult.err == nil && pResult.res.Status != "passed"
+
 	baselines, baseErr := o.store.ListBaselines(persistCtx, "main")
 	if baseErr != nil {
 		log.Printf("warning: baseline lookup failed for run %s: %v", runID, baseErr)
@@ -268,8 +270,12 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 	} else {
 		run.GateReport = triage.EvaluateGate(&run, baselines)
 	}
+	if personasAggregateFailed {
+		run.GateReport.Passed = false
+		run.GateReport.Reasons = append(run.GateReport.Reasons, `personas runner declared aggregate status "failed"`)
+	}
 	run.GatePassed = run.GateReport.Passed
-	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil && run.GatePassed && !hasFailedComponent(run) {
+	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil && !personasAggregateFailed && run.GatePassed && !hasFailedComponent(run) {
 		run.Status = "passed"
 	} else {
 		run.Status = "failed"

@@ -43,12 +43,13 @@ func runGate(args []string) error {
 	var allSteps []models.StepResult
 	var rawDefects []models.DefectFinding
 	var (
-		hasPersonas       bool
-		hasAPI            bool
-		personasRunID     string
-		personasTargetURL string
-		apiRunID          string
-		apiTargetURL      string
+		hasPersonas             bool
+		hasAPI                  bool
+		personasAggregateFailed bool
+		personasRunID           string
+		personasTargetURL       string
+		apiRunID                string
+		apiTargetURL            string
 	)
 
 	if *personasPath != "" {
@@ -64,6 +65,7 @@ func runGate(args []string) error {
 			return fmt.Errorf("invalid personas report: %w", err)
 		}
 		hasPersonas = true
+		personasAggregateFailed = prResp.Status != "passed"
 		personasRunID = strings.TrimSpace(prResp.RunID)
 		personasTargetURL = strings.TrimRight(strings.TrimSpace(prResp.TargetURL), "/")
 		run.PersonaResults = prResp.Results
@@ -140,15 +142,30 @@ func runGate(args []string) error {
 	}
 
 	run.GateReport = triage.EvaluateGate(&run, baselines)
+	if personasAggregateFailed {
+		run.GateReport.Passed = false
+		run.GateReport.Reasons = append(run.GateReport.Reasons, `personas report declared aggregate status "failed"`)
+	}
 	run.GatePassed = run.GateReport.Passed
-	hasFailedStep := false
-	for _, st := range allSteps {
-		if st.Status == "failed" {
-			hasFailedStep = true
+	hasFailedComponent := personasAggregateFailed
+	if run.APIResult != nil && run.APIResult.Status != "passed" {
+		hasFailedComponent = true
+	}
+	for _, pr := range run.PersonaResults {
+		if pr.Status != "passed" {
+			hasFailedComponent = true
 			break
 		}
 	}
-	if len(run.Defects) == 0 && run.GatePassed && !hasFailedStep {
+	if !hasFailedComponent {
+		for _, st := range allSteps {
+			if st.Status != "passed" {
+				hasFailedComponent = true
+				break
+			}
+		}
+	}
+	if len(run.Defects) == 0 && run.GatePassed && !hasFailedComponent {
 		run.Status = "passed"
 	} else {
 		run.Status = "failed"

@@ -554,3 +554,58 @@ func TestTriggerRunRejectsIncompleteAndMismatchedWorkerReports(t *testing.T) {
 	}
 }
 
+func TestTriggerRunFailsOnFailedAggregatePersonasStatus(t *testing.T) {
+	ctx := context.Background()
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.PersonasRunnerResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "failed",
+			DurationMs: 25,
+			Results:    buildMockPersonaResults(req),
+		})
+	}))
+	defer personasSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		_ = json.NewEncoder(w).Encode(models.APISuiteResponse{
+			RunID:      runID,
+			TargetURL:  targetSrv.URL,
+			Status:     "passed",
+			DurationMs: 15,
+			Steps:      []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 15}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	store := db.NewMemoryStore()
+	defer store.Close()
+	orch := New(config.Config{
+		TargetURL:              targetSrv.URL,
+		PersonasURL:            personasSrv.URL,
+		APISuiteURL:            apiSrv.URL,
+		ArtifactsDir:           t.TempDir(),
+		ArtifactsRetentionRuns: 10,
+	}, store, nil, nil)
+
+	res, err := orch.TriggerRun(ctx, TriggerOptions{Branch: "main", Mode: models.ModeFull})
+	if err != nil {
+		t.Fatalf("TriggerRun failed: %v", err)
+	}
+	if res.Status != "failed" || res.GatePassed {
+		t.Fatalf("expected failed aggregate personas status to fail run and gate, got status=%q gate=%v", res.Status, res.GatePassed)
+	}
+}
+
+
