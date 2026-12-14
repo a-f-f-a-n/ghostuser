@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -319,6 +320,8 @@ func (o *Orchestrator) PruneOldArtifacts(ctx context.Context) {
 	}
 }
 
+var ErrRunNotEligibleForBaseline = errors.New("run is not eligible for baseline promotion")
+
 func (o *Orchestrator) PromoteBaseline(ctx context.Context, runID, branch string) ([]models.BaselineMetric, error) {
 	if branch == "" {
 		branch = "main"
@@ -326,6 +329,9 @@ func (o *Orchestrator) PromoteBaseline(ctx context.Context, runID, branch string
 	run, err := o.store.GetRun(ctx, runID)
 	if err != nil {
 		return nil, err
+	}
+	if err := triage.ValidateRunForBaseline(run); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRunNotEligibleForBaseline, err)
 	}
 	baselines := triage.BuildBaselinesFromRun(run, branch)
 	for _, b := range baselines {

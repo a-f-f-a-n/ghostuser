@@ -55,6 +55,42 @@ func ComputeEndpointP95Ms(steps []models.StepResult) float64 {
 	return p95FromDurations(durs)
 }
 
+func ValidateRunForBaseline(run models.RunRecord) error {
+	if run.Status != "passed" {
+		return fmt.Errorf("run %q has status %q (expected \"passed\")", run.ID, run.Status)
+	}
+	if !run.GatePassed {
+		return fmt.Errorf("run %q did not pass regression gate", run.ID)
+	}
+	if len(run.Defects) > 0 {
+		return fmt.Errorf("run %q contains %d defect(s)", run.ID, len(run.Defects))
+	}
+	if len(run.PersonaResults) == 0 && run.APIResult == nil {
+		return fmt.Errorf("run %q has no persona or API suite results", run.ID)
+	}
+	for _, pr := range run.PersonaResults {
+		if pr.Status != "passed" {
+			return fmt.Errorf("persona %q status is %q (expected \"passed\")", pr.Persona, pr.Status)
+		}
+		for _, st := range pr.Steps {
+			if st.Status != "passed" {
+				return fmt.Errorf("persona %q step %q status is %q", pr.Persona, st.StepName, st.Status)
+			}
+		}
+	}
+	if run.APIResult != nil {
+		if run.APIResult.Status != "passed" {
+			return fmt.Errorf("api-fuzzer status is %q (expected \"passed\")", run.APIResult.Status)
+		}
+		for _, st := range run.APIResult.Steps {
+			if st.Status != "passed" {
+				return fmt.Errorf("api-fuzzer step %q status is %q", st.StepName, st.Status)
+			}
+		}
+	}
+	return nil
+}
+
 func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.BaselineMetric {
 	if branch == "" {
 		branch = "main"
@@ -175,6 +211,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 	}
 
 	// 1. Evaluate defects (new functional/API/security/a11y/schema drift)
+	criticalDefects := 0
 	for i := range run.Defects {
 		d := &run.Defects[i]
 		if d.Fingerprint == "" {
@@ -182,6 +219,9 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		}
 		isNew := !knownFPs[d.Fingerprint]
 		d.IsNewRegression = isNew
+		if d.Severity == "critical" {
+			criticalDefects++
+		}
 		if d.Category == "schema_drift" {
 			report.SchemaDriftCount++
 		}
@@ -193,6 +233,10 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		}
 	}
 
+	if criticalDefects > 0 {
+		report.Passed = false
+		report.Reasons = append(report.Reasons, fmt.Sprintf("%d critical defect(s) present (severity floor blocks known criticals)", criticalDefects))
+	}
 	if run.SchemaDrift > report.SchemaDriftCount {
 		report.SchemaDriftCount = run.SchemaDrift
 	}

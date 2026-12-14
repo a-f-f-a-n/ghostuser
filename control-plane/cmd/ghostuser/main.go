@@ -340,6 +340,9 @@ func runGate(args []string) error {
 	}
 
 	if *exportBaseline != "" {
+		if err := triage.ValidateRunForBaseline(run); err != nil {
+			return fmt.Errorf("cannot export baseline: %w", err)
+		}
 		exported := triage.BuildBaselinesFromRun(run, "main")
 		bBytes, err := json.MarshalIndent(exported, "", "  ")
 		if err != nil {

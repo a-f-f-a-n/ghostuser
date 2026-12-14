@@ -378,3 +378,24 @@ func TestRunRemediateCLI(t *testing.T) {
 	}
 }
 
+func TestRunGateRejectsExportBaselineOnFailedRun(t *testing.T) {
+	tmpDir := t.TempDir()
+	apiRep := filepath.Join(tmpDir, "api-fail.json")
+	if err := os.WriteFile(apiRep, []byte(`{"run_id":"r-fail","target_url":"http://x","status":"failed","steps":[{"persona":"api-fuzzer","step_name":"idor","status":"failed","duration_ms":10}],"defects":[{"persona":"api-fuzzer","category":"security","severity":"critical","code":"SECURITY_CROSS_TENANT_IDOR","title":"IDOR","endpoint":"/api/orders/:id","stack_trace":"idor"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exportOut := filepath.Join(tmpDir, "exported-baseline.json")
+	err := runGate([]string{
+		"--api-report", apiRep,
+		"--markdown-out", filepath.Join(tmpDir, "out.md"),
+		"--testplan-out", filepath.Join(tmpDir, "plan.md"),
+		"--export-baseline", exportOut,
+	})
+	if err == nil {
+		t.Fatal("expected --export-baseline to reject a failed run")
+	}
+	if _, statErr := os.Stat(exportOut); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no baseline file written for failed run, statErr=%v", statErr)
+	}
+}
+

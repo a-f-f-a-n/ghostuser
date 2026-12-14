@@ -382,3 +382,126 @@ func TestStableFingerprintSeparatesIdentityFromMeasurements(t *testing.T) {
 		t.Fatalf("legacy fingerprints should preserve distinct meaningful HTTP status codes")
 	}
 }
+
+func TestValidateRunForBaseline(t *testing.T) {
+	validRun := models.RunRecord{
+		ID:         "r-valid",
+		Status:     "passed",
+		GatePassed: true,
+		PersonaResults: []models.PersonaRunResult{
+			{
+				Persona: "visual-stability",
+				Status:  "passed",
+				Steps:   []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 50}},
+			},
+		},
+		APIResult: &models.APISuiteResponse{
+			Status: "passed",
+			Steps:  []models.StepResult{{StepName: "contract", Status: "passed", DurationMs: 25}},
+		},
+	}
+	if err := ValidateRunForBaseline(validRun); err != nil {
+		t.Fatalf("expected valid run to be eligible, got %v", err)
+	}
+
+	failedStatus := validRun
+	failedStatus.Status = "failed"
+	if err := ValidateRunForBaseline(failedStatus); err == nil {
+		t.Fatal("expected failed status run to be rejected")
+	}
+
+	failedGate := validRun
+	failedGate.GatePassed = false
+	if err := ValidateRunForBaseline(failedGate); err == nil {
+		t.Fatal("expected GatePassed=false run to be rejected")
+	}
+
+	withDefect := validRun
+	withDefect.Defects = []models.DefectFinding{{Title: "IDOR"}}
+	if err := ValidateRunForBaseline(withDefect); err == nil {
+		t.Fatal("expected run with defects to be rejected")
+	}
+
+	emptyResults := models.RunRecord{ID: "r-empty", Status: "passed", GatePassed: true}
+	if err := ValidateRunForBaseline(emptyResults); err == nil {
+		t.Fatal("expected empty run with no results to be rejected")
+	}
+
+	failedStep := validRun
+	failedStep.PersonaResults = []models.PersonaRunResult{
+		{
+			Persona: "visual-stability",
+			Status:  "passed",
+			Steps:   []models.StepResult{{StepName: "load", Status: "failed", DurationMs: 50}},
+		},
+	}
+	if err := ValidateRunForBaseline(failedStep); err == nil {
+		t.Fatal("expected run with failed step to be rejected")
+	}
+}
+
+func TestEvaluateGateCriticalSeverityFloor(t *testing.T) {
+	knownCritical := models.DefectFinding{
+		Code:       "SECURITY_CROSS_TENANT_IDOR",
+		Persona:    "race-auth",
+		Category:   "security",
+		Severity:   "critical",
+		Title:      "Cross-tenant IDOR vulnerability",
+		Endpoint:   "/api/orders/:id",
+		StackTrace: "idor",
+	}
+	critFP := ComputeFingerprint(knownCritical)
+
+	knownLow := models.DefectFinding{
+		Code:       "FUNCTIONAL_MINOR_WARNING",
+		Persona:    "boundary-safety",
+		Category:   "functional",
+		Severity:   "low",
+		Title:      "Minor validation quirk",
+		Endpoint:   "/api/orders",
+		StackTrace: "minor",
+	}
+	lowFP := ComputeFingerprint(knownLow)
+
+	baselines := []models.BaselineMetric{
+		{
+			Key:               "persona:race-auth",
+			Branch:            "main",
+			KnownFingerprints: []string{critFP, lowFP},
+		},
+	}
+
+	runWithKnownCrit := models.RunRecord{
+		ID:      "pr-known-crit",
+		Defects: []models.DefectFinding{knownCritical},
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "passed", Steps: []models.StepResult{{StepName: "idor", Status: "passed", DurationMs: 20}}},
+		},
+	}
+	critReport := EvaluateGate(&runWithKnownCrit, baselines)
+	if critReport.Passed {
+		t.Fatal("expected baselined critical defect to fail gate due to severity floor")
+	}
+	foundFloorReason := false
+	for _, r := range critReport.Reasons {
+		if strings.Contains(r, "critical defect(s) present") {
+			foundFloorReason = true
+			break
+		}
+	}
+	if !foundFloorReason {
+		t.Fatalf("expected severity floor reason in %v", critReport.Reasons)
+	}
+
+	runWithKnownLow := models.RunRecord{
+		ID:      "pr-known-low",
+		Defects: []models.DefectFinding{knownLow},
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "boundary-safety", Status: "passed", Steps: []models.StepResult{{StepName: "boundary", Status: "passed", DurationMs: 20}}},
+		},
+	}
+	lowReport := EvaluateGate(&runWithKnownLow, baselines)
+	if !lowReport.Passed {
+		t.Fatalf("expected baselined low defect with passing steps to pass gate, got reasons: %v", lowReport.Reasons)
+	}
+}

@@ -293,4 +293,55 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 	if cbChk3Rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 after breaker reset, got %d", cbChk3Rec.Code)
 	}
+
+	// 12. Baseline promotion rejects failed runs (409) and allows passing defect-free runs (200)
+	failedRun := models.RunRecord{
+		ID:         "run-failed-1",
+		Branch:     "main",
+		Mode:       models.ModeFull,
+		TargetURL:  "http://demo-target:3000",
+		Status:     "failed",
+		GatePassed: false,
+		Defects: []models.DefectFinding{
+			{Fingerprint: "fp_bad", Severity: "critical", Category: "security", Title: "IDOR"},
+		},
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "failed", Steps: []models.StepResult{{StepName: "idor", Status: "failed"}}},
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := store.SaveRun(context.Background(), failedRun); err != nil {
+		t.Fatal(err)
+	}
+
+	promFailAPI := httptest.NewRequest(http.MethodPost, "/api/v1/baselines/promote", strings.NewReader(`{"run_id":"run-failed-1","branch":"main"}`))
+	promFailAPI.Header.Set("Content-Type", "application/json")
+	promFailAPIRec := httptest.NewRecorder()
+	handler.ServeHTTP(promFailAPIRec, promFailAPI)
+	if promFailAPIRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict promoting failed run via API, got %d body=%s", promFailAPIRec.Code, promFailAPIRec.Body.String())
+	}
+
+	promFailPart := httptest.NewRequest(http.MethodPost, "/partials/baselines/promote?run_id=run-failed-1", nil)
+	promFailPartRec := httptest.NewRecorder()
+	handler.ServeHTTP(promFailPartRec, promFailPart)
+	if promFailPartRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict promoting failed run via partial, got %d", promFailPartRec.Code)
+	}
+
+	promPassAPI := httptest.NewRequest(http.MethodPost, "/api/v1/baselines/promote", strings.NewReader(`{"run_id":"run-test-1","branch":"main"}`))
+	promPassAPI.Header.Set("Content-Type", "application/json")
+	promPassAPIRec := httptest.NewRecorder()
+	handler.ServeHTTP(promPassAPIRec, promPassAPI)
+	if promPassAPIRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 promoting healthy run via API, got %d body=%s", promPassAPIRec.Code, promPassAPIRec.Body.String())
+	}
+
+	runsHTMLReq := httptest.NewRequest(http.MethodGet, "/partials/runs", nil)
+	runsHTMLRec := httptest.NewRecorder()
+	handler.ServeHTTP(runsHTMLRec, runsHTMLReq)
+	bodyRuns := runsHTMLRec.Body.String()
+	if strings.Contains(bodyRuns, "run_id=run-failed-1") || !strings.Contains(bodyRuns, "run_id=run-test-1") || !strings.Contains(bodyRuns, "Ineligible") {
+		t.Fatalf("expected Promote main hidden for run-failed-1 and visible for run-test-1")
+	}
 }

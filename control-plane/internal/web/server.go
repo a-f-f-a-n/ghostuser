@@ -407,6 +407,10 @@ func (s *Server) handlePromoteBaselinePartial(w http.ResponseWriter, r *http.Req
 			http.NotFound(w, r)
 			return
 		}
+		if errors.Is(err, orchestrator.ErrRunNotEligibleForBaseline) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -557,6 +561,10 @@ func (s *Server) handlePromoteBaselineAPI(w http.ResponseWriter, r *http.Request
 	baselines, err := s.orch.PromoteBaseline(r.Context(), body.RunID, body.Branch)
 	if errors.Is(err, db.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		return
+	}
+	if errors.Is(err, orchestrator.ErrRunNotEligibleForBaseline) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	if err != nil {
