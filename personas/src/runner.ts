@@ -188,16 +188,9 @@ export async function executePersonasRun(
     };
 
     const runIsolatedLane = async () => {
-      const concurrency = Math.min(3, isolated.length);
-      let nextIdx = 0;
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (nextIdx < isolated.length) {
-          const persona = isolated[nextIdx];
-          nextIdx += 1;
-          await runSinglePersona(persona);
-        }
-      });
-      await Promise.all(workers);
+      for (const persona of isolated) {
+        await runSinglePersona(persona);
+      }
     };
 
     await Promise.all([runMutatingLane(), runIsolatedLane()]);
