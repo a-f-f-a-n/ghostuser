@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/db"
@@ -69,6 +70,7 @@ type StatusView struct {
 type Backend interface {
 	Get(ctx context.Context, target string) (models.CircuitBreakerRecord, error)
 	Save(ctx context.Context, rec models.CircuitBreakerRecord) error
+	Update(ctx context.Context, target string, fn func(rec models.CircuitBreakerRecord, exists bool) (next models.CircuitBreakerRecord, save bool, err error)) (models.CircuitBreakerRecord, error)
 }
 
 type StoreBackend struct {
@@ -87,7 +89,16 @@ func (b *StoreBackend) Save(ctx context.Context, rec models.CircuitBreakerRecord
 	return b.store.SaveCircuitBreaker(ctx, rec)
 }
 
+func (b *StoreBackend) Update(
+	ctx context.Context,
+	target string,
+	fn func(rec models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error),
+) (models.CircuitBreakerRecord, error) {
+	return b.store.UpdateCircuitBreaker(ctx, target, fn)
+}
+
 type FileBackend struct {
+	mu   sync.Mutex
 	path string
 }
 
@@ -95,7 +106,46 @@ func NewFileBackend(path string) *FileBackend {
 	return &FileBackend{path: path}
 }
 
-func (b *FileBackend) loadMap() (map[string]models.CircuitBreakerRecord, error) {
+func (b *FileBackend) withLock(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	dir := filepath.Dir(b.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := b.path + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+
+	for {
+		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			continue
+		}
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
+func (b *FileBackend) loadMapLocked() (map[string]models.CircuitBreakerRecord, error) {
 	raw, err := os.ReadFile(b.path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -107,38 +157,10 @@ func (b *FileBackend) loadMap() (map[string]models.CircuitBreakerRecord, error) 
 	if err := json.Unmarshal(raw, &records); err != nil || records == nil {
 		return make(map[string]models.CircuitBreakerRecord), nil
 	}
-	// If someone saved a single record JSON object directly, support gracefully by ignoring/resetting if not a map.
 	return records, nil
 }
 
-func (b *FileBackend) Get(_ context.Context, target string) (models.CircuitBreakerRecord, error) {
-	records, err := b.loadMap()
-	if err != nil {
-		return models.CircuitBreakerRecord{}, err
-	}
-	rec, ok := records[target]
-	if !ok {
-		return models.CircuitBreakerRecord{}, db.ErrNotFound
-	}
-	if rec.Target == "" {
-		rec.Target = target
-	}
-	if rec.FailureTimestamps == nil {
-		rec.FailureTimestamps = make([]time.Time, 0)
-	}
-	return rec, nil
-}
-
-func (b *FileBackend) Save(_ context.Context, rec models.CircuitBreakerRecord) error {
-	records, err := b.loadMap()
-	if err != nil {
-		return err
-	}
-	if rec.FailureTimestamps == nil {
-		rec.FailureTimestamps = make([]time.Time, 0)
-	}
-	records[rec.Target] = rec
-
+func (b *FileBackend) saveMapLocked(records map[string]models.CircuitBreakerRecord) error {
 	dir := filepath.Dir(b.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -178,8 +200,90 @@ func (b *FileBackend) Save(_ context.Context, rec models.CircuitBreakerRecord) e
 	return nil
 }
 
+func normalizeFileRecord(rec models.CircuitBreakerRecord, target string) models.CircuitBreakerRecord {
+	if rec.Target == "" {
+		rec.Target = target
+	}
+	if rec.FailureTimestamps == nil {
+		rec.FailureTimestamps = make([]time.Time, 0)
+	}
+	return rec
+}
+
+func (b *FileBackend) Get(ctx context.Context, target string) (models.CircuitBreakerRecord, error) {
+	var out models.CircuitBreakerRecord
+	err := b.withLock(ctx, func() error {
+		records, err := b.loadMapLocked()
+		if err != nil {
+			return err
+		}
+		rec, ok := records[target]
+		if !ok {
+			return db.ErrNotFound
+		}
+		out = normalizeFileRecord(rec, target)
+		return nil
+	})
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	return out, nil
+}
+
+func (b *FileBackend) Save(ctx context.Context, rec models.CircuitBreakerRecord) error {
+	return b.withLock(ctx, func() error {
+		records, err := b.loadMapLocked()
+		if err != nil {
+			return err
+		}
+		if rec.FailureTimestamps == nil {
+			rec.FailureTimestamps = make([]time.Time, 0)
+		}
+		records[rec.Target] = rec
+		return b.saveMapLocked(records)
+	})
+}
+
+func (b *FileBackend) Update(
+	ctx context.Context,
+	target string,
+	fn func(rec models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error),
+) (models.CircuitBreakerRecord, error) {
+	var out models.CircuitBreakerRecord
+	err := b.withLock(ctx, func() error {
+		records, err := b.loadMapLocked()
+		if err != nil {
+			return err
+		}
+		rec, exists := records[target]
+		if exists {
+			rec = normalizeFileRecord(rec, target)
+		}
+		next, save, err := fn(rec, exists)
+		if err != nil {
+			return err
+		}
+		if save {
+			next.Target = target
+			if next.LastUpdatedAt.IsZero() {
+				next.LastUpdatedAt = time.Now().UTC()
+			}
+			next = normalizeFileRecord(next, target)
+			records[target] = next
+			if err := b.saveMapLocked(records); err != nil {
+				return err
+			}
+		}
+		out = next
+		return nil
+	})
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	return out, nil
+}
+
 type CircuitBreaker struct {
-	mu      sync.Mutex
 	backend Backend
 	nowFn   func() time.Time
 }
@@ -287,62 +391,69 @@ func (cb *CircuitBreaker) Check(ctx context.Context, target string, policy Polic
 	}
 	target = normalizeTarget(target)
 
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
+	var (
+		allowed    bool
+		retryAfter time.Duration
+	)
+	updated, err := cb.backend.Update(ctx, target, func(existing models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error) {
+		now := cb.nowFn().UTC()
+		var rec models.CircuitBreakerRecord
+		if !exists {
+			rec = defaultRecord(target, now)
+		} else {
+			rec = normalizeRecord(existing, target, now)
+		}
+		rec.FailureTimestamps = pruneTimestamps(rec.FailureTimestamps, now, policy.Window)
 
-	now := cb.nowFn().UTC()
-	rec, err := cb.loadOrDefault(ctx, target, now)
+		switch rec.State {
+		case "closed":
+			allowed = true
+			retryAfter = 0
+			return rec, false, nil
+		case "open":
+			var elapsed time.Duration
+			if rec.OpenedAt != nil {
+				elapsed = now.Sub(*rec.OpenedAt)
+				if elapsed >= policy.Cooldown {
+					rec.State = "half_open"
+					t := now
+					rec.HalfOpenSince = &t
+					rec.LastUpdatedAt = now
+					allowed = true
+					retryAfter = 0
+					return rec, true, nil
+				}
+			}
+			rec.TotalBlocked++
+			rec.LastUpdatedAt = now
+			remaining := policy.Cooldown
+			if rec.OpenedAt != nil {
+				remaining = policy.Cooldown - elapsed
+			}
+			allowed = false
+			retryAfter = remaining
+			return rec, true, nil
+		default: // half_open single-probe guard
+			if rec.HalfOpenSince != nil && now.Sub(*rec.HalfOpenSince) < policy.Cooldown {
+				remaining := policy.Cooldown - now.Sub(*rec.HalfOpenSince)
+				rec.TotalBlocked++
+				rec.LastUpdatedAt = now
+				allowed = false
+				retryAfter = remaining
+				return rec, true, nil
+			}
+			t := now
+			rec.HalfOpenSince = &t
+			rec.LastUpdatedAt = now
+			allowed = true
+			retryAfter = 0
+			return rec, true, nil
+		}
+	})
 	if err != nil {
 		return false, StatusView{}, err
 	}
-	rec.FailureTimestamps = pruneTimestamps(rec.FailureTimestamps, now, policy.Window)
-
-	switch rec.State {
-	case "closed":
-		return true, formatView(rec, true, 0, policy), nil
-	case "open":
-		var elapsed time.Duration
-		if rec.OpenedAt != nil {
-			elapsed = now.Sub(*rec.OpenedAt)
-			if elapsed >= policy.Cooldown {
-				rec.State = "half_open"
-				t := now
-				rec.HalfOpenSince = &t
-				rec.LastUpdatedAt = now
-				if err := cb.backend.Save(ctx, rec); err != nil {
-					return false, StatusView{}, err
-				}
-				return true, formatView(rec, true, 0, policy), nil
-			}
-		}
-		rec.TotalBlocked++
-		rec.LastUpdatedAt = now
-		if err := cb.backend.Save(ctx, rec); err != nil {
-			return false, StatusView{}, err
-		}
-		remaining := policy.Cooldown
-		if rec.OpenedAt != nil {
-			remaining = policy.Cooldown - elapsed
-		}
-		return false, formatView(rec, false, remaining, policy), nil
-	default: // half_open single-probe guard
-		if rec.HalfOpenSince != nil && now.Sub(*rec.HalfOpenSince) < policy.Cooldown {
-			remaining := policy.Cooldown - now.Sub(*rec.HalfOpenSince)
-			rec.TotalBlocked++
-			rec.LastUpdatedAt = now
-			if err := cb.backend.Save(ctx, rec); err != nil {
-				return false, StatusView{}, err
-			}
-			return false, formatView(rec, false, remaining, policy), nil
-		}
-		t := now
-		rec.HalfOpenSince = &t
-		rec.LastUpdatedAt = now
-		if err := cb.backend.Save(ctx, rec); err != nil {
-			return false, StatusView{}, err
-		}
-		return true, formatView(rec, true, 0, policy), nil
-	}
+	return allowed, formatView(updated, allowed, retryAfter, policy), nil
 }
 
 func (cb *CircuitBreaker) Record(ctx context.Context, target, outcome string, policy Policy) (StatusView, error) {
@@ -354,49 +465,50 @@ func (cb *CircuitBreaker) Record(ctx context.Context, target, outcome string, po
 	}
 	target = normalizeTarget(target)
 
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
+	updated, err := cb.backend.Update(ctx, target, func(existing models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error) {
+		now := cb.nowFn().UTC()
+		var rec models.CircuitBreakerRecord
+		if !exists {
+			rec = defaultRecord(target, now)
+		} else {
+			rec = normalizeRecord(existing, target, now)
+		}
+		priorState := rec.State
+		rec.TotalRemediations++
+		rec.LastOutcome = outcome
+		rec.LastUpdatedAt = now
 
-	now := cb.nowFn().UTC()
-	rec, err := cb.loadOrDefault(ctx, target, now)
+		if outcome == "success" {
+			rec.State = "closed"
+			rec.FailureTimestamps = make([]time.Time, 0)
+			rec.ConsecutiveFailures = 0
+			rec.OpenedAt = nil
+			rec.HalfOpenSince = nil
+		} else {
+			failures := pruneTimestamps(rec.FailureTimestamps, now, policy.Window)
+			failures = append(failures, now)
+			rec.FailureTimestamps = failures
+			rec.ConsecutiveFailures++
+			if priorState == "half_open" || len(failures) >= policy.MaxFailures {
+				rec.State = "open"
+				t := now
+				rec.OpenedAt = &t
+				rec.HalfOpenSince = nil
+			} else {
+				rec.State = "closed"
+			}
+		}
+		return rec, true, nil
+	})
 	if err != nil {
 		return StatusView{}, err
 	}
-	priorState := rec.State
-	rec.TotalRemediations++
-	rec.LastOutcome = outcome
-	rec.LastUpdatedAt = now
-
-	if outcome == "success" {
-		rec.State = "closed"
-		rec.FailureTimestamps = make([]time.Time, 0)
-		rec.ConsecutiveFailures = 0
-		rec.OpenedAt = nil
-		rec.HalfOpenSince = nil
-	} else {
-		failures := pruneTimestamps(rec.FailureTimestamps, now, policy.Window)
-		failures = append(failures, now)
-		rec.FailureTimestamps = failures
-		rec.ConsecutiveFailures++
-		if priorState == "half_open" || len(failures) >= policy.MaxFailures {
-			rec.State = "open"
-			t := now
-			rec.OpenedAt = &t
-			rec.HalfOpenSince = nil
-		} else {
-			rec.State = "closed"
-		}
-	}
-
-	if err := cb.backend.Save(ctx, rec); err != nil {
-		return StatusView{}, err
-	}
-	allowed := rec.State == "closed"
+	allowed := updated.State == "closed"
 	var retryAfter time.Duration
-	if rec.State == "open" {
+	if updated.State == "open" {
 		retryAfter = policy.Cooldown
 	}
-	return formatView(rec, allowed, retryAfter, policy), nil
+	return formatView(updated, allowed, retryAfter, policy), nil
 }
 
 func (cb *CircuitBreaker) Status(ctx context.Context, target string, policy Policy) (StatusView, error) {
@@ -404,9 +516,6 @@ func (cb *CircuitBreaker) Status(ctx context.Context, target string, policy Poli
 		return StatusView{}, err
 	}
 	target = normalizeTarget(target)
-
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
 
 	now := cb.nowFn().UTC()
 	rec, err := cb.loadOrDefault(ctx, target, now)
@@ -444,13 +553,11 @@ func (cb *CircuitBreaker) Reset(ctx context.Context, target string, policy Polic
 	}
 	target = normalizeTarget(target)
 
-	cb.mu.Lock()
-	defer cb.mu.Unlock()
-
-	now := cb.nowFn().UTC()
-	rec := defaultRecord(target, now)
-	if err := cb.backend.Save(ctx, rec); err != nil {
+	updated, err := cb.backend.Update(ctx, target, func(_ models.CircuitBreakerRecord, _ bool) (models.CircuitBreakerRecord, bool, error) {
+		return defaultRecord(target, cb.nowFn().UTC()), true, nil
+	})
+	if err != nil {
 		return StatusView{}, err
 	}
-	return formatView(rec, true, 0, policy), nil
+	return formatView(updated, true, 0, policy), nil
 }

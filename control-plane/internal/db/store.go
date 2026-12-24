@@ -39,6 +39,7 @@ type Store interface {
 
 	GetCircuitBreaker(ctx context.Context, target string) (models.CircuitBreakerRecord, error)
 	SaveCircuitBreaker(ctx context.Context, rec models.CircuitBreakerRecord) error
+	UpdateCircuitBreaker(ctx context.Context, target string, fn func(rec models.CircuitBreakerRecord, exists bool) (next models.CircuitBreakerRecord, save bool, err error)) (models.CircuitBreakerRecord, error)
 	Close()
 }
 
@@ -394,6 +395,31 @@ func (m *MemoryStore) SaveCircuitBreaker(_ context.Context, rec models.CircuitBr
 	}
 	m.breakers[rec.Target] = cloneBreakerRecord(rec)
 	return nil
+}
+
+func (m *MemoryStore) UpdateCircuitBreaker(
+	_ context.Context,
+	target string,
+	fn func(rec models.CircuitBreakerRecord, exists bool) (next models.CircuitBreakerRecord, save bool, err error),
+) (models.CircuitBreakerRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, exists := m.breakers[target]
+	if exists {
+		rec = cloneBreakerRecord(rec)
+	}
+	next, save, err := fn(rec, exists)
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	if save {
+		next.Target = target
+		if next.LastUpdatedAt.IsZero() {
+			next.LastUpdatedAt = time.Now().UTC()
+		}
+		m.breakers[target] = cloneBreakerRecord(next)
+	}
+	return cloneBreakerRecord(next), nil
 }
 
 func (m *MemoryStore) Close() {}

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,3 +204,148 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("GetCircuitBreaker mismatch: %+v err=%v", cb, err)
 	}
 }
+
+func TestPostgresStoreCircuitBreakerConcurrentMultiInstance(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL unset; skipping PostgresStore concurrency integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pg1, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatalf("OpenPostgres pg1: %v", err)
+	}
+	defer pg1.Close()
+
+	pg2, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatalf("OpenPostgres pg2: %v", err)
+	}
+	defer pg2.Close()
+
+	if _, err := pg1.pool.Exec(ctx, `TRUNCATE TABLE remediation_circuit_breakers`); err != nil {
+		t.Fatalf("truncate remediation_circuit_breakers: %v", err)
+	}
+
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+
+	// Case A: expired-open -> half_open single-probe race across two independent pools.
+	openedAt := now.Add(-60 * time.Second)
+	if err := pg1.SaveCircuitBreaker(ctx, models.CircuitBreakerRecord{
+		Target:            "demo-target",
+		State:             "open",
+		FailureTimestamps: []time.Time{openedAt},
+		OpenedAt:          &openedAt,
+		LastUpdatedAt:     openedAt,
+	}); err != nil {
+		t.Fatalf("seed open breaker: %v", err)
+	}
+
+	const callers = 20
+	var winners atomic.Int32
+	var errCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		pool := pg1
+		if i%2 == 1 {
+			pool = pg2
+		}
+		go func(store *PostgresStore) {
+			defer wg.Done()
+			<-start
+			won := false
+			_, uErr := store.UpdateCircuitBreaker(ctx, "demo-target", func(rec models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error) {
+				if !exists {
+					return rec, false, errors.New("expected seeded breaker row to exist")
+				}
+				if rec.State == "open" && rec.OpenedAt != nil && now.Sub(*rec.OpenedAt) >= 30*time.Second {
+					rec.State = "half_open"
+					tHalf := now
+					rec.HalfOpenSince = &tHalf
+					rec.LastUpdatedAt = now
+					won = true
+					return rec, true, nil
+				}
+				rec.TotalBlocked++
+				rec.LastUpdatedAt = now
+				return rec, true, nil
+			})
+			if uErr != nil {
+				errCount.Add(1)
+				return
+			}
+			if won {
+				winners.Add(1)
+			}
+		}(pool)
+	}
+	close(start)
+	wg.Wait()
+
+	if errCount.Load() != 0 {
+		t.Fatalf("Case A: expected 0 errors across concurrent UpdateCircuitBreaker calls, got %d", errCount.Load())
+	}
+	if winners.Load() != 1 {
+		t.Fatalf("Case A: expected exactly 1 half_open probe winner across two Postgres pools, got %d", winners.Load())
+	}
+	gotA, err := pg2.GetCircuitBreaker(ctx, "demo-target")
+	if err != nil {
+		t.Fatalf("Case A: GetCircuitBreaker: %v", err)
+	}
+	if gotA.State != "half_open" || gotA.TotalBlocked != callers-1 {
+		t.Fatalf("Case A: expected state=half_open total_blocked=%d, got %+v", callers-1, gotA)
+	}
+
+	// Case B: first-row creation + concurrent failure increments on a brand-new target.
+	const increments = 20
+	var recErrs atomic.Int32
+	startB := make(chan struct{})
+	for i := 0; i < increments; i++ {
+		wg.Add(1)
+		pool := pg1
+		if i%2 == 1 {
+			pool = pg2
+		}
+		go func(store *PostgresStore) {
+			defer wg.Done()
+			<-startB
+			_, uErr := store.UpdateCircuitBreaker(ctx, "brand-new-target", func(rec models.CircuitBreakerRecord, exists bool) (models.CircuitBreakerRecord, bool, error) {
+				if !exists {
+					rec = models.CircuitBreakerRecord{
+						Target:            "brand-new-target",
+						State:             "closed",
+						FailureTimestamps: make([]time.Time, 0),
+					}
+				}
+				rec.FailureTimestamps = append(rec.FailureTimestamps, now)
+				rec.ConsecutiveFailures++
+				rec.TotalRemediations++
+				rec.LastOutcome = "failure"
+				rec.LastUpdatedAt = now
+				return rec, true, nil
+			})
+			if uErr != nil {
+				recErrs.Add(1)
+			}
+		}(pool)
+	}
+	close(startB)
+	wg.Wait()
+
+	if recErrs.Load() != 0 {
+		t.Fatalf("Case B: expected 0 errors across concurrent failure increments, got %d", recErrs.Load())
+	}
+	gotB, err := pg1.GetCircuitBreaker(ctx, "brand-new-target")
+	if err != nil {
+		t.Fatalf("Case B: GetCircuitBreaker: %v", err)
+	}
+	if gotB.ConsecutiveFailures != increments || gotB.TotalRemediations != increments || len(gotB.FailureTimestamps) != increments {
+		t.Fatalf("Case B: expected %d consecutive/total/timestamps (zero lost updates), got %+v", increments, gotB)
+	}
+}
+

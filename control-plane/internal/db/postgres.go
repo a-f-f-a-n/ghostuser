@@ -544,7 +544,7 @@ func (p *PostgresStore) GetCircuitBreaker(ctx context.Context, target string) (m
 	return rec, nil
 }
 
-func (p *PostgresStore) SaveCircuitBreaker(ctx context.Context, rec models.CircuitBreakerRecord) error {
+func upsertCircuitBreakerExec(ctx context.Context, execFn func(context.Context, string, ...any) (any, error), rec models.CircuitBreakerRecord) (models.CircuitBreakerRecord, error) {
 	if rec.LastUpdatedAt.IsZero() {
 		rec.LastUpdatedAt = time.Now().UTC()
 	}
@@ -554,9 +554,9 @@ func (p *PostgresStore) SaveCircuitBreaker(ctx context.Context, rec models.Circu
 	}
 	tsRaw, err := json.Marshal(tsSlice)
 	if err != nil {
-		return err
+		return models.CircuitBreakerRecord{}, err
 	}
-	_, err = p.pool.Exec(ctx, `
+	_, err = execFn(ctx, `
 		INSERT INTO remediation_circuit_breakers (
 			target, state, failure_timestamps, consecutive_failures, total_remediations,
 			total_blocked, opened_at, half_open_since, last_outcome, last_updated_at
@@ -575,5 +575,81 @@ func (p *PostgresStore) SaveCircuitBreaker(ctx context.Context, rec models.Circu
 		rec.Target, rec.State, tsRaw, rec.ConsecutiveFailures, rec.TotalRemediations,
 		rec.TotalBlocked, rec.OpenedAt, rec.HalfOpenSince, rec.LastOutcome, rec.LastUpdatedAt,
 	)
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	return rec, nil
+}
+
+func (p *PostgresStore) SaveCircuitBreaker(ctx context.Context, rec models.CircuitBreakerRecord) error {
+	_, err := upsertCircuitBreakerExec(ctx, func(ctx context.Context, sql string, args ...any) (any, error) {
+		return p.pool.Exec(ctx, sql, args...)
+	}, rec)
 	return err
+}
+
+func (p *PostgresStore) UpdateCircuitBreaker(
+	ctx context.Context,
+	target string,
+	fn func(rec models.CircuitBreakerRecord, exists bool) (next models.CircuitBreakerRecord, save bool, err error),
+) (models.CircuitBreakerRecord, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize concurrent first-time initialization and state transitions per target across processes.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "remediation_circuit_breaker:"+target); err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+
+	var rec models.CircuitBreakerRecord
+	var tsRaw []byte
+	var openedAt *time.Time
+	var halfOpenSince *time.Time
+	exists := true
+	err = tx.QueryRow(ctx, `
+		SELECT target, state, failure_timestamps, consecutive_failures, total_remediations,
+			total_blocked, opened_at, half_open_since, last_outcome, last_updated_at
+		FROM remediation_circuit_breakers
+		WHERE target = $1
+		FOR UPDATE
+	`, target).Scan(
+		&rec.Target, &rec.State, &tsRaw, &rec.ConsecutiveFailures, &rec.TotalRemediations,
+		&rec.TotalBlocked, &openedAt, &halfOpenSince, &rec.LastOutcome, &rec.LastUpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		exists = false
+		rec = models.CircuitBreakerRecord{}
+	} else if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	} else {
+		rec.FailureTimestamps = make([]time.Time, 0)
+		if len(tsRaw) > 0 {
+			_ = json.Unmarshal(tsRaw, &rec.FailureTimestamps)
+		}
+		rec.OpenedAt = openedAt
+		rec.HalfOpenSince = halfOpenSince
+	}
+
+	next, save, err := fn(rec, exists)
+	if err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	if save {
+		next.Target = target
+		saved, err := upsertCircuitBreakerExec(ctx, func(ctx context.Context, sql string, args ...any) (any, error) {
+			return tx.Exec(ctx, sql, args...)
+		}, next)
+		if err != nil {
+			return models.CircuitBreakerRecord{}, err
+		}
+		next = saved
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return models.CircuitBreakerRecord{}, err
+	}
+	return next, nil
 }

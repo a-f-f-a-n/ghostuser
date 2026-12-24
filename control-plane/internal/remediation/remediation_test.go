@@ -423,3 +423,132 @@ func TestValidateContainerAndImageArgs(t *testing.T) {
 		t.Fatal("expected ExecCmd not to run on invalid rollback image")
 	}
 }
+
+func TestCircuitBreakerMultiInstanceConcurrency(t *testing.T) {
+	ctx := context.Background()
+	policy := Policy{MaxFailures: 1, Window: time.Minute, Cooldown: 30 * time.Second}
+
+	runRace := func(name string, makePair func() (*CircuitBreaker, *CircuitBreaker, time.Time, func(time.Time))) {
+		t.Run(name, func(t *testing.T) {
+			cbA, cbB, t0, setClock := makePair()
+
+			// 1. Open circuit on instance A, then advance clock past cooldown and race 20 Checks across A and B.
+			if _, err := cbA.Record(ctx, "demo-target", "failure", policy); err != nil {
+				t.Fatalf("seed failure: %v", err)
+			}
+			setClock(t0.Add(31 * time.Second))
+
+			const callers = 20
+			var allowedCount atomic.Int32
+			var errCount atomic.Int32
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < callers; i++ {
+				wg.Add(1)
+				inst := cbA
+				if i%2 == 1 {
+					inst = cbB
+				}
+				go func(cb *CircuitBreaker) {
+					defer wg.Done()
+					<-start
+					allowed, _, err := cb.Check(ctx, "demo-target", policy)
+					if err != nil {
+						errCount.Add(1)
+						return
+					}
+					if allowed {
+						allowedCount.Add(1)
+					}
+				}(inst)
+			}
+			close(start)
+			wg.Wait()
+
+			if errCount.Load() != 0 {
+				t.Fatalf("expected 0 errors across concurrent Checks, got %d", errCount.Load())
+			}
+			if allowedCount.Load() != 1 {
+				t.Fatalf("expected exactly 1 half_open probe winner across two instances, got %d", allowedCount.Load())
+			}
+			stView, err := cbA.Status(ctx, "demo-target", policy)
+			if err != nil || stView.State != "half_open" || stView.TotalBlocked != callers-1 {
+				t.Fatalf("expected state=half_open total_blocked=%d, got %+v err=%v", callers-1, stView, err)
+			}
+
+			// 2. Concurrent Record calls on a brand-new target across A and B must lose zero updates.
+			const records = 20
+			startRec := make(chan struct{})
+			var recErrs atomic.Int32
+			for i := 0; i < records; i++ {
+				wg.Add(1)
+				inst := cbA
+				if i%2 == 1 {
+					inst = cbB
+				}
+				go func(cb *CircuitBreaker) {
+					defer wg.Done()
+					<-startRec
+					if _, err := cb.Record(ctx, "brand-new-target", "failure", Policy{MaxFailures: 10, Window: time.Minute, Cooldown: 30 * time.Second}); err != nil {
+						recErrs.Add(1)
+					}
+				}(inst)
+			}
+			close(startRec)
+			wg.Wait()
+
+			if recErrs.Load() != 0 {
+				t.Fatalf("expected 0 Record errors, got %d", recErrs.Load())
+			}
+			finalView, err := cbB.Status(ctx, "brand-new-target", policy)
+			if err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+			if finalView.TotalRemediations != records || finalView.ConsecutiveFailures != records {
+				t.Fatalf("expected %d total_remediations and consecutive_failures (zero lost updates), got %+v", records, finalView)
+			}
+		})
+	}
+
+	runRace("MemoryStore_TwoInstances", func() (*CircuitBreaker, *CircuitBreaker, time.Time, func(time.Time)) {
+		st := db.NewMemoryStore()
+		t.Cleanup(st.Close)
+		var mu sync.RWMutex
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.RLock()
+			defer mu.RUnlock()
+			return now
+		}
+		setClock := func(next time.Time) {
+			mu.Lock()
+			now = next
+			mu.Unlock()
+		}
+		return NewCircuitBreaker(NewStoreBackend(st)).WithClock(clock),
+			NewCircuitBreaker(NewStoreBackend(st)).WithClock(clock),
+			now,
+			setClock
+	})
+
+	runRace("FileBackend_TwoInstances_Flock", func() (*CircuitBreaker, *CircuitBreaker, time.Time, func(time.Time)) {
+		path := filepath.Join(t.TempDir(), "cb.json")
+		var mu sync.RWMutex
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.RLock()
+			defer mu.RUnlock()
+			return now
+		}
+		setClock := func(next time.Time) {
+			mu.Lock()
+			now = next
+			mu.Unlock()
+		}
+		return NewCircuitBreaker(NewFileBackend(path)).WithClock(clock),
+			NewCircuitBreaker(NewFileBackend(path)).WithClock(clock),
+			now,
+			setClock
+	})
+}
+
