@@ -111,7 +111,47 @@ async def execute_api_suite(
     drift_count = 0
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        token = await login_as_alice(client, clean_url, trace_ctx, profile=prof)
+        try:
+            token = await login_as_alice(client, clean_url, trace_ctx, profile=prof)
+        except Exception as exc:
+            all_steps.append(
+                StepResult(
+                    persona="api-fuzzer",
+                    step_name="api_login_setup",
+                    status="failed",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    endpoint=prof.routes.api_login,
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    detail=str(exc),
+                )
+            )
+            all_defects.append(
+                DefectFinding(
+                    persona="api-fuzzer",
+                    category="reliability",
+                    severity="critical",
+                    code="API_LOGIN_SETUP_FAILED",
+                    title="API suite login setup failed",
+                    description=str(exc),
+                    endpoint=prof.routes.api_login,
+                    stack_trace=repr(exc),
+                    trace_id=trace_ctx.trace_id,
+                    traceparent=trace_ctx.traceparent,
+                    evidence={"error": str(exc)},
+                )
+            )
+            return ApiSuiteResponse(
+                run_id=run_id,
+                target_url=clean_url,
+                status="failed",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                trace_id=trace_ctx.trace_id,
+                traceparent=trace_ctx.traceparent,
+                schema_drift_count=0,
+                steps=all_steps,
+                defects=all_defects,
+            )
 
         try:
             s_steps, s_defects, drift_count = await run_schema_and_stateful_checks(

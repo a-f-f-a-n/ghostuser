@@ -5,6 +5,13 @@ import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
 import type { PersonaRunResult, ReplayManifest } from '../types';
 import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
 
+const SERVER_500_TEXT_RE =
+  /\(\s*500\s*\)|\b(?:http|status|error)\s*[:=]?\s*500\b|\b500\s+internal\s+server\s+error\b|\bserver\s+error\s*\(?\s*500\s*\)?/i;
+
+export function statusTextIndicatesServer500(text: string): boolean {
+  return SERVER_500_TEXT_RE.test(text);
+}
+
 export async function runSubwayTunnelPersona(opts: {
   browser: Browser;
   runId: string;
@@ -171,7 +178,7 @@ export async function runSubwayTunnelPersona(opts: {
     const afterData = (await afterRes.json()) as { balance_cents: number };
     const deducted = beforeBalance - afterData.balance_cents;
 
-    const has500 = server500Responses.length > 0 || statusText.includes('500');
+    const has500 = server500Responses.length > 0 || statusTextIndicatesServer500(statusText);
     const idempotencyViolated = deducted > expectedAmount || createdTransferIds.size > 1;
     const transferUnsettled = !has500 && !idempotencyViolated && deducted !== expectedAmount;
 

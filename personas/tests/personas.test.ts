@@ -4,12 +4,15 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { preparePersonaArtifacts, screenshotPathForIndex } from '../src/artifacts';
 import { computeFaultDecision, createSeededRng } from '../src/cdp-chaos';
+import { hasUnescapedXssHtml } from '../src/personas/boundary-safety';
 import {
   buildExpectedDefects,
   canonicalSha256,
+  isRedirectToRoute,
   isSyntheticNetworkConsoleError,
   shouldAttachTraceparent,
 } from '../src/personas/shared';
+import { statusTextIndicatesServer500 } from '../src/personas/subway-tunnel';
 import { loadTargetProfile } from '../src/profile';
 import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { partitionPersonasForExecution } from '../src/runner';
@@ -358,5 +361,22 @@ describe('GhostUser Personas Engine Unit Tests', () => {
       headers: { Cookie: 'ns_session=expired_invalid_token_000' },
     });
     expect(safeExpired).toContain('Cookie: ns_session=expired_invalid_token_000');
+  });
+
+  it('detects quoted XSS HTML, avoids 500 substring false positives, and matches login redirects accurately', () => {
+    expect(hasUnescapedXssHtml('<div><img src="x" onerror="window.__ghostuser_xss=1"></div>')).toBe(true);
+    expect(hasUnescapedXssHtml('<div><img src=x onerror=window.__ghostuser_xss=1></div>')).toBe(true);
+    expect(hasUnescapedXssHtml('<div>&lt;img src="x" onerror="window.__ghostuser_xss=1"&gt;</div>')).toBe(false);
+
+    expect(statusTextIndicatesServer500('Transfer failed (500): Internal error')).toBe(true);
+    expect(statusTextIndicatesServer500('HTTP 500 Internal Server Error')).toBe(true);
+    expect(statusTextIndicatesServer500('Transfer completed: tx-acme-500')).toBe(false);
+    expect(statusTextIndicatesServer500('Balance $500.00')).toBe(false);
+
+    expect(isRedirectToRoute('/login?next=/profile', '/login', 'http://demo-target:3000')).toBe(true);
+    expect(isRedirectToRoute('http://demo-target:3000/login/', '/login', 'http://demo-target:3000')).toBe(true);
+    expect(isRedirectToRoute('/profile', '/login', 'http://demo-target:3000')).toBe(false);
+    expect(isRedirectToRoute('/profile', '/profile', 'http://demo-target:3000')).toBe(true);
+    expect(isRedirectToRoute('', '/login', 'http://demo-target:3000')).toBe(false);
   });
 });

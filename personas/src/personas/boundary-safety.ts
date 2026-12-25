@@ -2,7 +2,18 @@ import type { Browser } from 'playwright';
 import { captureAnnotatedScreenshot, screenshotPathForIndex } from '../artifacts';
 import { buildCurlRepro, buildPlaywrightRepro } from '../repro';
 import type { PersonaRunResult, ReplayManifest } from '../types';
-import { createPersonaContext, finalizePersonaContext, loginAsAlice } from './shared';
+import {
+  createPersonaContext,
+  finalizePersonaContext,
+  isRedirectToRoute,
+  loginAsAlice,
+} from './shared';
+
+const UNESCAPED_XSS_IMG_RE = /<img\b[^>]*\bonerror\s*=\s*["']?[^"']*__ghostuser_xss/i;
+
+export function hasUnescapedXssHtml(html: string): boolean {
+  return UNESCAPED_XSS_IMG_RE.test(html);
+}
 
 export async function runBoundarySafetyPersona(opts: {
   browser: Browser;
@@ -197,8 +208,15 @@ export async function runBoundarySafetyPersona(opts: {
     const staleCsrfRes = await page.request.post(`${targetUrl}${profile.routes.profile}`, {
       headers: { traceparent: traceCtx.traceparent },
       form: { _csrf: 'stale-csrf-token-invalid', display_name: 'Alice Tremblay' },
+      maxRedirects: 0,
     });
-    if (staleCsrfRes.status() === 403) {
+    const csrfStatus = staleCsrfRes.status();
+    const csrfLocation = staleCsrfRes.headers()['location'] ?? '';
+    const csrfRedirectedToLogin =
+      csrfStatus >= 300 &&
+      csrfStatus < 400 &&
+      isRedirectToRoute(csrfLocation, profile.routes.login, targetUrl);
+    if (csrfStatus === 403) {
       steps.push({
         persona: 'boundary-safety',
         step_name: 'stale_csrf_enforcement',
@@ -209,13 +227,13 @@ export async function runBoundarySafetyPersona(opts: {
         traceparent: traceCtx.traceparent,
       });
     } else {
-      const isBypass = staleCsrfRes.status() >= 200 && staleCsrfRes.status() < 400;
-      const is5xx = staleCsrfRes.status() >= 500;
+      const isBypass = csrfStatus >= 200 && csrfStatus < 400 && !csrfRedirectedToLogin;
+      const is5xx = csrfStatus >= 500;
       const shot = screenshotPathForIndex(artifacts, defects.length);
       const shotOk = await captureAnnotatedScreenshot(page, shot.abs, {
         title: isBypass
-          ? `CSRF check bypassed (HTTP ${staleCsrfRes.status()} instead of 403)`
-          : `Unexpected CSRF probe status HTTP ${staleCsrfRes.status()}`,
+          ? `CSRF check bypassed (HTTP ${csrfStatus} instead of 403)`
+          : `Unexpected CSRF probe status HTTP ${csrfStatus}`,
         traceId: traceCtx.traceId,
       });
       steps.push({
@@ -227,7 +245,7 @@ export async function runBoundarySafetyPersona(opts: {
         selector: profileFormSelector,
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
-        detail: `Expected 403 on stale CSRF token, got ${staleCsrfRes.status()}`,
+        detail: `Expected 403 on stale CSRF token, got ${csrfStatus}`,
       });
       defects.push({
         code: isBypass ? 'SECURITY_CSRF_BYPASS' : is5xx ? 'RELIABILITY_CSRF_PROBE_5XX' : 'SECURITY_CSRF_UNEXPECTED_STATUS',
@@ -237,13 +255,13 @@ export async function runBoundarySafetyPersona(opts: {
         title: isBypass
           ? `CSRF protection bypassed on POST ${profile.routes.profile} with stale _csrf token`
           : `Unexpected HTTP status on stale CSRF probe at ${profile.routes.profile}`,
-        description: `Cookie-authenticated form POST with invalid _csrf token returned HTTP ${staleCsrfRes.status()} instead of 403 Forbidden.`,
+        description: `Cookie-authenticated form POST with invalid _csrf token returned HTTP ${csrfStatus} instead of 403 Forbidden.`,
         endpoint: profile.routes.profile,
         selector: profileFormSelector,
         stack_trace: isBypass
-          ? `CSRFBypass: POST ${profile.routes.profile} returned ${staleCsrfRes.status()} without valid CSRF token`
-          : `CSRFProbeUnexpectedStatus: POST ${profile.routes.profile} returned ${staleCsrfRes.status()}`,
-        evidence: { actual_status: staleCsrfRes.status(), expected_status: 403 },
+          ? `CSRFBypass: POST ${profile.routes.profile} returned ${csrfStatus} without valid CSRF token`
+          : `CSRFProbeUnexpectedStatus: POST ${profile.routes.profile} returned ${csrfStatus}`,
+        evidence: { actual_status: csrfStatus, expected_status: 403 },
         trace_id: traceCtx.traceId,
         traceparent: traceCtx.traceparent,
         repro_curl: buildCurlRepro({
@@ -271,11 +289,13 @@ export async function runBoundarySafetyPersona(opts: {
     });
     await page.waitForTimeout(100);
 
-    const xssTriggered = await page.evaluate(() =>
-      Boolean((window as unknown as { __ghostuser_xss?: number }).__ghostuser_xss),
-    );
+    const xssProbe = await page.evaluate(() => ({
+      triggered: Boolean((window as unknown as { __ghostuser_xss?: number }).__ghostuser_xss),
+      domInjected: Boolean(document.querySelector('img[onerror*="__ghostuser_xss"]')),
+    }));
     const rawHtml = await page.content();
-    const unescapedXss = rawHtml.includes('<img src=x onerror=');
+    const xssTriggered = xssProbe.triggered;
+    const unescapedXss = xssProbe.domInjected || hasUnescapedXssHtml(rawHtml);
 
     const sqliRes = await page.request.get(
       `${targetUrl}${profile.routes.apiOrders}?q=${encodeURIComponent(sqliPayload)}`,

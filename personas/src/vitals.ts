@@ -86,8 +86,16 @@ export async function inspectLayoutAndImages(page: Page): Promise<{
     );
     const brokenImages: string[] = [];
     for (const img of Array.from(document.querySelectorAll('img'))) {
-      if (img.loading === 'lazy' && img.getBoundingClientRect().top > window.innerHeight) {
-        continue;
+      if (img.loading === 'lazy') {
+        const rect = img.getBoundingClientRect();
+        const style = window.getComputedStyle(img);
+        if (
+          style.display === 'none' ||
+          (rect.width === 0 && rect.height === 0) ||
+          rect.top > window.innerHeight
+        ) {
+          continue;
+        }
       }
       if (!img.complete || img.naturalWidth === 0) {
         brokenImages.push(img.getAttribute('src') || img.alt || 'img');

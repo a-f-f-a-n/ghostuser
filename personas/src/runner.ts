@@ -193,7 +193,11 @@ export async function executePersonasRun(
       }
     };
 
-    await Promise.all([runMutatingLane(), runIsolatedLane()]);
+    const laneResults = await Promise.allSettled([runMutatingLane(), runIsolatedLane()]);
+    const firstFailure = laneResults.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstFailure) {
+      throw firstFailure.reason;
+    }
 
     for (const persona of vitalsSensitive) {
       await runSinglePersona(persona);

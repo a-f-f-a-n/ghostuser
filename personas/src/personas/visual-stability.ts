@@ -29,7 +29,14 @@ export async function runVisualStabilityPersona(opts: {
   });
 
   const { page, targetUrl, profile, traceCtx, steps, defects, artifacts } = bundle;
-  let maxVitals: WebVitals = { lcp_ms: 0, cls: 0, inp_ms: 0 };
+  let maxVitals: WebVitals = {
+    lcp_ms: 0,
+    cls: 0,
+    inp_ms: 0,
+    lcp_observed: false,
+    cls_observed: false,
+    inp_observed: false,
+  };
   const uniqueBrokenImages = new Set<string>();
 
   try {
@@ -58,12 +65,24 @@ export async function runVisualStabilityPersona(opts: {
             .click({ timeout: 2000, position: { x: 4, y: 4 } })
             .catch(() => {});
         });
+      // Wait two animation frames so Event Timing entries flush before reading INP
+      await page
+        .evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        )
+        .catch(() => {});
 
       const vitals = await collectWebVitals(page);
       maxVitals = {
         lcp_ms: Math.max(maxVitals.lcp_ms, vitals.lcp_ms),
         cls: Math.max(maxVitals.cls, vitals.cls),
         inp_ms: Math.max(maxVitals.inp_ms, vitals.inp_ms),
+        lcp_observed: Boolean(maxVitals.lcp_observed || vitals.lcp_observed),
+        cls_observed: Boolean(maxVitals.cls_observed || vitals.cls_observed),
+        inp_observed: Boolean(maxVitals.inp_observed || vitals.inp_observed),
       };
 
       const { overflowPx, brokenImages } = await inspectLayoutAndImages(page);
@@ -310,7 +329,10 @@ export async function runVisualStabilityPersona(opts: {
           evidence: { failed_asset_urls: bundle.failedAssetUrls, count: bundle.failedAssetUrls.length },
           trace_id: traceCtx.traceId,
           traceparent: traceCtx.traceparent,
-          repro_curl: buildCurlRepro({ method: 'GET', url: firstAsset }),
+          repro_curl: buildCurlRepro({
+            method: 'GET',
+            url: firstAsset.replace(/^\d{3}\s+/, ''),
+          }),
           repro_playwright: buildPlaywrightRepro({
             targetUrl,
             path: profile.routes.dashboard,

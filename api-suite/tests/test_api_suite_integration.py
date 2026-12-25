@@ -461,3 +461,31 @@ def test_sqli_probe_accepts_waf_and_validation_rejections_fails_500() -> None:
     finally:
         server.shutdown()
 
+
+def test_login_failure_returns_valid_failed_api_suite_response() -> None:
+    class Login500Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            body = json.dumps({"error": "internal_server_error"}).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Login500Handler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        resp = asyncio.run(execute_api_suite(base_url, "run-login-500"))
+        assert resp.status == "failed"
+        assert resp.run_id == "run-login-500"
+        assert len(resp.steps) == 1
+        assert resp.steps[0].step_name == "api_login_setup"
+        assert resp.steps[0].status == "failed"
+        assert any(d.code == "API_LOGIN_SETUP_FAILED" and d.severity == "critical" for d in resp.defects)
+    finally:
+        server.shutdown()

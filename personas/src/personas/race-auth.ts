@@ -6,6 +6,7 @@ import {
   attachTargetOriginTraceparent,
   createPersonaContext,
   finalizePersonaContext,
+  isRedirectToRoute,
   loginAsAlice,
 } from './shared';
 
@@ -282,14 +283,21 @@ export async function runRaceAuthPersona(opts: {
     const targetIdorId = profile.idor.crossTenantOrderId;
     const idorApiRes = await page.request.get(`${targetUrl}${profile.routes.apiOrders}/${targetIdorId}`, {
       headers: { Authorization: `Bearer ${auth1.token}`, traceparent: traceCtx.traceparent },
+      maxRedirects: 0,
     });
     const idorWebRes = await page.request.get(`${targetUrl}${profile.routes.orders}/${targetIdorId}`, {
       headers: { traceparent: traceCtx.traceparent },
+      maxRedirects: 0,
     });
     const webStatus = idorWebRes.status();
+    const webLocation = idorWebRes.headers()['location'] ?? '';
+    const webRedirectedToLogin =
+      webStatus >= 300 &&
+      webStatus < 400 &&
+      isRedirectToRoute(webLocation, profile.routes.login, targetUrl);
 
     const apiDenied = idorApiRes.status() === 403 || idorApiRes.status() === 404;
-    const webDenied = webStatus === 403 || webStatus === 404;
+    const webDenied = webStatus === 403 || webStatus === 404 || webRedirectedToLogin;
 
     if (!apiDenied || !webDenied) {
       const leaked =

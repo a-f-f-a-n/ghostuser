@@ -57,6 +57,23 @@ export function isSyntheticNetworkConsoleError(text: string): boolean {
   return SYNTHETIC_NETWORK_CONSOLE_ERR_RE.test(text);
 }
 
+export function isRedirectToRoute(location: string, routePath: string, baseUrl: string): boolean {
+  if (!location || !routePath) {
+    return false;
+  }
+  try {
+    const resolved = new URL(location, baseUrl);
+    const cleanRoute = routePath !== '/' ? routePath.replace(/\/+$/, '') : '/';
+    const cleanPath = resolved.pathname !== '/' ? resolved.pathname.replace(/\/+$/, '') : '/';
+    if (cleanRoute === '/') {
+      return cleanPath === '/';
+    }
+    return cleanPath === cleanRoute || cleanPath.startsWith(`${cleanRoute}/`);
+  } catch {
+    return false;
+  }
+}
+
 export function shouldAttachTraceparent(requestUrl: string, targetUrl: string): boolean {
   try {
     const req = new URL(requestUrl);
