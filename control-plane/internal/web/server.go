@@ -50,6 +50,8 @@ type Server struct {
 	noticeMu          sync.Mutex
 	lastChaosNotice   string
 	lastChaosNoticeAt time.Time
+
+	baseCtx context.Context
 }
 
 func NewServer(
@@ -69,7 +71,21 @@ func NewServer(
 		metrics:         metrics,
 		broker:          broker,
 		webhookMessages: make([]map[string]any, 0),
+		baseCtx:         context.Background(),
 	}
+}
+
+func (s *Server) SetBaseContext(ctx context.Context) {
+	if ctx != nil {
+		s.baseCtx = ctx
+	}
+}
+
+func (s *Server) runBaseContext() context.Context {
+	if s.baseCtx != nil {
+		return s.baseCtx
+	}
+	return context.Background()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -450,9 +466,13 @@ func (s *Server) handleRunsPartial(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request) {
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	runCtx, cancel := context.WithTimeout(s.runBaseContext(), 5*time.Minute)
 	defer cancel()
 	if _, err := s.orch.TriggerRun(runCtx, orchestrator.TriggerOptions{Branch: "main", Mode: models.ModeFull}); err != nil {
+		if errors.Is(err, orchestrator.ErrRunQueueFull) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
 		http.Error(w, "trigger run failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -465,9 +485,13 @@ func (s *Server) handleTriggerRunPartial(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleCanaryProbePartial(w http.ResponseWriter, r *http.Request) {
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	runCtx, cancel := context.WithTimeout(s.runBaseContext(), 5*time.Minute)
 	defer cancel()
 	if _, err := s.canary.RunOnce(runCtx); err != nil {
+		if errors.Is(err, orchestrator.ErrRunQueueFull) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
 		log.Printf("canary probe partial warning: %v", err)
 	}
 	runs, err := s.store.ListRuns(r.Context(), 20)
@@ -599,7 +623,7 @@ func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be full, canary, or pr_gate"})
 		return
 	}
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	runCtx, cancel := context.WithTimeout(s.runBaseContext(), 5*time.Minute)
 	defer cancel()
 	run, err := s.orch.TriggerRun(runCtx, orchestrator.TriggerOptions{
 		Branch:   body.Branch,
@@ -607,6 +631,10 @@ func (s *Server) handleTriggerRunAPI(w http.ResponseWriter, r *http.Request) {
 		Personas: body.Personas,
 	})
 	if err != nil {
+		if errors.Is(err, orchestrator.ErrRunQueueFull) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -712,11 +740,15 @@ func (s *Server) handleCanaryStatusAPI(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCanaryProbeAPI(w http.ResponseWriter, r *http.Request) {
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
+	runCtx, cancel := context.WithTimeout(s.runBaseContext(), 5*time.Minute)
 	defer cancel()
 	run, err := s.canary.RunOnce(runCtx)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{
+		status := http.StatusInternalServerError
+		if errors.Is(err, orchestrator.ErrRunQueueFull) {
+			status = http.StatusTooManyRequests
+		}
+		writeJSON(w, status, map[string]any{
 			"error":  err.Error(),
 			"canary": s.canary.Status(),
 		})

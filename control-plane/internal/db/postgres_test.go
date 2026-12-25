@@ -75,10 +75,50 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("ListRuns mismatch: %+v err=%v", runs, err)
 	}
 
-	reaped, err := pg.ReapStaleRuns(ctx, "interrupted by restart")
-	if err != nil || reaped != 1 {
-		t.Fatalf("ReapStaleRuns expected 1, got %d err=%v", reaped, err)
+	freshRun := models.RunRecord{
+		ID:        "pg-run-fresh",
+		Branch:    "main",
+		Mode:      models.ModeCanary,
+		TargetURL: "http://demo-target:3000",
+		Status:    "running",
+		CreatedAt: time.Now().UTC(),
 	}
+	if err := pg.SaveRun(ctx, freshRun); err != nil {
+		t.Fatalf("SaveRun fresh: %v", err)
+	}
+	if _, err := pg.pool.Exec(ctx, `
+		INSERT INTO runs (id, branch, mode, target_url, status, gate_passed, payload, created_at)
+		VALUES ('pg-run-corrupt', 'main', 'full', 'http://demo-target:3000', 'running', FALSE, '{"corrupt": true'::jsonb || '{}'::jsonb, $1)
+	`, now); err != nil {
+		// Valid jsonb that fails RunRecord unmarshal (string instead of int duration_ms)
+		if _, err2 := pg.pool.Exec(ctx, `
+			INSERT INTO runs (id, branch, mode, target_url, status, gate_passed, payload, created_at)
+			VALUES ('pg-run-corrupt', 'main', 'full', 'http://demo-target:3000', 'running', FALSE, '{"id":"pg-run-corrupt","duration_ms":"bad-type","keep_me":123}'::jsonb, $1)
+		`, now); err2 != nil {
+			t.Fatalf("insert corrupt run: %v", err2)
+		}
+	}
+
+	reaped, err := pg.ReapStaleRuns(ctx, time.Minute, "interrupted by restart")
+	if err != nil || reaped != 2 {
+		t.Fatalf("ReapStaleRuns(1m) expected 2 (stale + corrupt, fresh spared), got %d err=%v", reaped, err)
+	}
+	freshAfter, err := pg.GetRun(ctx, "pg-run-fresh")
+	if err != nil || freshAfter.Status != "running" {
+		t.Fatalf("expected fresh running run spared, got %+v err=%v", freshAfter, err)
+	}
+	var corruptStatus string
+	var corruptPayload string
+	if err := pg.pool.QueryRow(ctx, `SELECT status, payload::text FROM runs WHERE id = 'pg-run-corrupt'`).Scan(&corruptStatus, &corruptPayload); err != nil {
+		t.Fatalf("query corrupt run: %v", err)
+	}
+	if corruptStatus != "failed" || !strings.Contains(corruptPayload, "keep_me") {
+		t.Fatalf("expected corrupt run failed with raw payload preserved, status=%q payload=%s", corruptStatus, corruptPayload)
+	}
+	if _, err := pg.pool.Exec(ctx, `DELETE FROM runs WHERE id IN ('pg-run-fresh', 'pg-run-corrupt')`); err != nil {
+		t.Fatalf("cleanup extra runs: %v", err)
+	}
+
 	staleAfter, err := pg.GetRun(ctx, "pg-run-stale")
 	if err != nil || staleAfter.Status != "failed" || staleAfter.GatePassed || staleAfter.CompletedAt == nil {
 		t.Fatalf("expected reaped run failed with CompletedAt, got %+v err=%v", staleAfter, err)

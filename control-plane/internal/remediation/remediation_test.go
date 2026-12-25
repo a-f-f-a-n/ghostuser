@@ -691,3 +691,129 @@ func TestRemediatorDoesNotLeakAPIKeyToTargetOrRedirect(t *testing.T) {
 	}
 }
 
+func TestRollbackContainerNonDestructiveIPv6BridgeAndEscalation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. IPv6 bind address formats as [::1]:3000:3000, bridge omits --network-alias, and failed docker run restores backup
+	var cmds []string
+	rem := NewRemediator(Options{
+		TargetContainer: "demo-app",
+		RollbackImage:   "demo-app:v1",
+		BindAddr:        "::1",
+		OTLPEndpoint:    "http://otel:4318",
+	})
+	rem.ExecCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		if strings.HasPrefix(line, "docker inspect -f ") {
+			return []byte("bridge\n"), nil
+		}
+		if strings.HasPrefix(line, "docker run ") {
+			return []byte("port already allocated"), errors.New("exit 125")
+		}
+		return []byte("ok"), nil
+	}
+	if err := rem.rollbackContainer(ctx, rem.Opts); err == nil {
+		t.Fatal("expected rollbackContainer to return error when docker run fails")
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "-p [::1]:3000:3000") {
+		t.Fatalf("expected IPv6 hostport [::1]:3000:3000, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "--network-alias") {
+		t.Fatalf("expected --network-alias omitted on default bridge network, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "docker rename demo-app demo-app-rollback-bak-") ||
+		!strings.Contains(joined, "docker rename demo-app-rollback-bak-") ||
+		!strings.Contains(joined, "docker start demo-app") {
+		t.Fatalf("expected rename-to-backup and restore-on-failure sequence, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "docker rm ") {
+		t.Fatalf("expected backup container not deleted when docker run failed, got:\n%s", joined)
+	}
+
+	// 2. User-defined network includes --network-alias and removes backup on success
+	cmds = nil
+	remNet := NewRemediator(Options{
+		TargetContainer: "demo-app",
+		RollbackImage:   "demo-app:v1",
+		BindAddr:        "127.0.0.1",
+		OTLPEndpoint:    "http://otel:4318",
+	})
+	remNet.ExecCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		line := name + " " + strings.Join(args, " ")
+		cmds = append(cmds, line)
+		if strings.HasPrefix(line, "docker inspect -f ") {
+			return []byte("ghostuser_ghostuser\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+	if err := remNet.rollbackContainer(ctx, remNet.Opts); err != nil {
+		t.Fatalf("expected rollback success on user-defined network, got %v", err)
+	}
+	joinedNet := strings.Join(cmds, "\n")
+	if !strings.Contains(joinedNet, "--network ghostuser_ghostuser --network-alias demo-target") ||
+		!strings.Contains(joinedNet, "docker rm demo-app-rollback-bak-") {
+		t.Fatalf("expected --network-alias and backup cleanup on success, got:\n%s", joinedNet)
+	}
+
+	// 3. Remediator.Run emits escalated audit event and signed alert when docker restart fails
+	var mu sync.Mutex
+	var events []string
+	var auditOutcomes []string
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/canary/status":
+			_, _ = w.Write([]byte(`{"consecutive_failures":3,"last_trace_id":"t-esc"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/check":
+			_, _ = w.Write([]byte(`{"state":"closed","allowed":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations/circuit-breaker/record":
+			_, _ = w.Write([]byte(`{"state":"open","allowed":false}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/remediations":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			auditOutcomes = append(auditOutcomes, body["outcome"].(string))
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhook/test-receiver":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			events = append(events, body["event"].(string))
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"accepted":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cpSrv.Close()
+
+	var out, errOut bytes.Buffer
+	remFail := NewRemediator(Options{
+		ControlPlaneURL:  cpSrv.URL,
+		TargetContainer:  "demo-app",
+		FailureThreshold: 3,
+		WebhookURL:       cpSrv.URL + "/api/v1/webhook/test-receiver",
+		WebhookSecret:    "esc-secret",
+	})
+	remFail.Out = &out
+	remFail.ErrOut = &errOut
+	remFail.CaptureDiagnostics = func(context.Context, Options) (string, error) { return "/tmp/b", nil }
+	remFail.ExecCmd = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("docker daemon down"), errors.New("exit 1")
+	}
+	res, err := remFail.Run(ctx)
+	if err == nil || res.Outcome != "escalated" {
+		t.Fatalf("expected escalated error on docker restart failure, got res=%+v err=%v", res, err)
+	}
+	if len(auditOutcomes) != 1 || auditOutcomes[0] != "escalated" {
+		t.Fatalf("expected escalated audit event recorded, got %v", auditOutcomes)
+	}
+	if len(events) != 2 || events[1] != "sre_remediation_escalated" {
+		t.Fatalf("expected sre_remediation_escalated webhook, got %v", events)
+	}
+}
+
+

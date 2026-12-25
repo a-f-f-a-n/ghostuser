@@ -26,6 +26,7 @@ type Config struct {
 	ControlPlaneURL         string
 	ArtifactsRetentionRuns  int
 	AllowTargetResetData    bool
+	StaleRunReapAfter       time.Duration
 }
 
 func Load() Config {
@@ -40,6 +41,12 @@ func Load() Config {
 	retention, err := strconv.Atoi(getEnv("ARTIFACTS_RETENTION_RUNS", "50"))
 	if err != nil || retention <= 0 {
 		retention = 50
+	}
+	var staleReapAfter time.Duration
+	if rawReap := strings.TrimSpace(os.Getenv("STALE_RUN_REAP_AFTER")); rawReap != "" {
+		if d, dErr := time.ParseDuration(rawReap); dErr == nil && d > 0 {
+			staleReapAfter = d
+		}
 	}
 	apiKey := os.Getenv("CONTROL_PLANE_API_KEY")
 	return Config{
@@ -61,6 +68,7 @@ func Load() Config {
 		ControlPlaneURL:        getEnv("CONTROL_PLANE_URL", "http://control-plane:8080"),
 		ArtifactsRetentionRuns: retention,
 		AllowTargetResetData:   envBool("ALLOW_TARGET_RESET_DATA", false),
+		StaleRunReapAfter:      staleReapAfter,
 	}
 }
 

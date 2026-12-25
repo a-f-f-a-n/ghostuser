@@ -473,50 +473,75 @@ func (r *Remediator) rollbackContainer(ctx context.Context, opts Options) error 
 
 	var firstNet string
 	var extraNets []string
-	if netOut, err := r.ExecCmd(
-		ctx,
-		"docker", "inspect",
-		"-f", `{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}`,
-		opts.TargetContainer,
-	); err == nil {
-		for _, line := range strings.Split(string(netOut), "\n") {
-			netName := strings.TrimSpace(line)
-			if netName == "" {
-				continue
-			}
-			if err := ValidateContainerName(netName); err != nil {
-				return err
-			}
-			if firstNet == "" {
-				firstNet = netName
-			} else {
-				extraNets = append(extraNets, netName)
+	containerExists := false
+	if _, inspectErr := r.ExecCmd(ctx, "docker", "container", "inspect", opts.TargetContainer); inspectErr == nil {
+		containerExists = true
+		if netOut, err := r.ExecCmd(
+			ctx,
+			"docker", "inspect",
+			"-f", `{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}`,
+			opts.TargetContainer,
+		); err == nil {
+			for _, line := range strings.Split(string(netOut), "\n") {
+				netName := strings.TrimSpace(line)
+				if netName == "" {
+					continue
+				}
+				if err := ValidateContainerName(netName); err != nil {
+					return err
+				}
+				if firstNet == "" {
+					firstNet = netName
+				} else {
+					extraNets = append(extraNets, netName)
+				}
 			}
 		}
 	}
 
-	_, _ = r.ExecCmd(ctx, "docker", "stop", opts.TargetContainer)
-	_, _ = r.ExecCmd(ctx, "docker", "rm", opts.TargetContainer)
+	backupName := ""
+	if containerExists {
+		candidateBackup := fmt.Sprintf("%s-rollback-bak-%d", opts.TargetContainer, time.Now().UTC().Unix())
+		if out, err := r.ExecCmd(ctx, "docker", "stop", opts.TargetContainer); err != nil {
+			return fmt.Errorf("docker stop %s failed: %w (%s)", opts.TargetContainer, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := r.ExecCmd(ctx, "docker", "rename", opts.TargetContainer, candidateBackup); err != nil {
+			_, _ = r.ExecCmd(ctx, "docker", "start", opts.TargetContainer)
+			return fmt.Errorf("docker rename %s to backup failed: %w (%s)", opts.TargetContainer, err, strings.TrimSpace(string(out)))
+		}
+		backupName = candidateBackup
+	}
 
+	portSpec := net.JoinHostPort(opts.BindAddr, "3000") + ":3000"
 	runArgs := []string{
 		"run", "-d",
 		"--name", opts.TargetContainer,
 		"--restart", "unless-stopped",
-		"-p", opts.BindAddr + ":3000:3000",
+		"-p", portSpec,
 		"-e", "PORT=3000",
 		"-e", "OTEL_SERVICE_NAME=demo-target",
 		"-e", "OTEL_EXPORTER_OTLP_ENDPOINT=" + opts.OTLPEndpoint,
 	}
 	if firstNet != "" {
-		runArgs = append(runArgs, "--network", firstNet, "--network-alias", "demo-target")
+		runArgs = append(runArgs, "--network", firstNet)
+		if firstNet != "bridge" && firstNet != "host" && firstNet != "none" {
+			runArgs = append(runArgs, "--network-alias", "demo-target")
+		}
 	}
 	runArgs = append(runArgs, opts.RollbackImage)
 
 	if out, err := r.ExecCmd(ctx, "docker", runArgs...); err != nil {
+		if backupName != "" {
+			_, _ = r.ExecCmd(ctx, "docker", "rename", backupName, opts.TargetContainer)
+			_, _ = r.ExecCmd(ctx, "docker", "start", opts.TargetContainer)
+		}
 		return fmt.Errorf("docker run rollback failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	for _, netName := range extraNets {
 		_, _ = r.ExecCmd(ctx, "docker", "network", "connect", netName, opts.TargetContainer)
+	}
+	if backupName != "" {
+		_, _ = r.ExecCmd(ctx, "docker", "rm", backupName)
 	}
 	return nil
 }
@@ -723,30 +748,48 @@ func (r *Remediator) Run(ctx context.Context) (Result, error) {
 		}, nil
 	}
 
+	var actionErr error
 	if opts.RollbackImage != "" {
 		fmt.Fprintf(r.Out, "[remediate] Rolling back %s to %s...\n", opts.TargetContainer, opts.RollbackImage)
-		if err := r.rollbackContainer(ctx, opts); err != nil {
-			_, _ = r.recordBreaker(ctx, opts, "failure")
-			return Result{
-				Outcome:             "escalated",
-				Action:              action,
-				ConsecutiveFailures: consecutive,
-				TraceID:             traceID,
-				BundleDir:           bundleDir,
-			}, err
-		}
+		actionErr = r.rollbackContainer(ctx, opts)
 	} else {
 		fmt.Fprintf(r.Out, "[remediate] Restarting container %s...\n", opts.TargetContainer)
 		if out, err := r.ExecCmd(ctx, "docker", "restart", opts.TargetContainer); err != nil {
-			_, _ = r.recordBreaker(ctx, opts, "failure")
-			return Result{
-				Outcome:             "escalated",
-				Action:              action,
-				ConsecutiveFailures: consecutive,
-				TraceID:             traceID,
-				BundleDir:           bundleDir,
-			}, fmt.Errorf("docker restart %s failed: %w (%s)", opts.TargetContainer, err, strings.TrimSpace(string(out)))
+			actionErr = fmt.Errorf("docker restart %s failed: %w (%s)", opts.TargetContainer, err, strings.TrimSpace(string(out)))
 		}
+	}
+	if actionErr != nil {
+		view, cbErr := r.recordBreaker(ctx, opts, "failure")
+		var viewPtr *StatusView
+		if cbErr == nil {
+			viewPtr = &view
+		} else {
+			fmt.Fprintf(r.ErrOut, "[remediate] Warning: failed updating circuit breaker outcome: %v\n", cbErr)
+		}
+		_ = r.postRemediationEvent(
+			ctx, opts,
+			fmt.Sprintf("canary_consecutive_failures_%d", consecutive),
+			action,
+			"escalated",
+			actionErr.Error(),
+			traceID,
+		)
+		if alertErr := r.sendSignedAlert(
+			ctx, opts,
+			"sre_remediation_escalated", "critical",
+			fmt.Sprintf("Remediation action %s failed for %s: %v", action, opts.TargetContainer, actionErr),
+			traceID, consecutive, bundleDir,
+		); alertErr != nil {
+			fmt.Fprintf(r.ErrOut, "[remediate] Warning: webhook alert delivery failed: %v\n", alertErr)
+		}
+		return Result{
+			Outcome:             "escalated",
+			Action:              action,
+			ConsecutiveFailures: consecutive,
+			TraceID:             traceID,
+			BundleDir:           bundleDir,
+			Breaker:             viewPtr,
+		}, actionErr
 	}
 
 	r.waitTargetHealthy(ctx, opts)

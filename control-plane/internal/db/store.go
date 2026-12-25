@@ -23,7 +23,7 @@ type Store interface {
 	GetRun(ctx context.Context, id string) (models.RunRecord, error)
 	ListRuns(ctx context.Context, limit int) ([]models.RunRecord, error)
 	CountRuns(ctx context.Context) (int, error)
-	ReapStaleRuns(ctx context.Context, reason string) (int, error)
+	ReapStaleRuns(ctx context.Context, olderThan time.Duration, reason string) (int, error)
 
 	UpsertDefect(ctx context.Context, defect models.DefectFinding) (models.DefectFinding, error)
 	ListDefects(ctx context.Context, limit int) ([]models.DefectFinding, error)
@@ -130,16 +130,23 @@ func (m *MemoryStore) CountRuns(_ context.Context) (int, error) {
 	return len(m.runs), nil
 }
 
-func (m *MemoryStore) ReapStaleRuns(_ context.Context, reason string) (int, error) {
+func (m *MemoryStore) ReapStaleRuns(_ context.Context, olderThan time.Duration, reason string) (int, error) {
 	if reason == "" {
 		reason = "interrupted by control-plane restart"
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
+	var cutoff time.Time
+	if olderThan > 0 {
+		cutoff = now.Add(-olderThan)
+	}
 	reaped := 0
 	for id, r := range m.runs {
 		if r.Status != "running" {
+			continue
+		}
+		if olderThan > 0 && r.CreatedAt.After(cutoff) {
 			continue
 		}
 		r.Status = "failed"

@@ -50,7 +50,7 @@ func runServe() {
 	}
 	defer store.Close()
 
-	if reaped, err := store.ReapStaleRuns(ctx, "interrupted by control-plane restart"); err != nil {
+	if reaped, err := store.ReapStaleRuns(ctx, cfg.StaleRunReapAfter, "interrupted by control-plane restart"); err != nil {
 		log.Printf("warning: failed to reap stale running runs on startup: %v", err)
 	} else if reaped > 0 {
 		log.Printf("reaped %d stale running run(s) left over from prior shutdown", reaped)
@@ -73,6 +73,7 @@ func runServe() {
 	}
 
 	srv := web.NewServer(cfg, store, orch, sched, metrics, broker)
+	srv.SetBaseContext(ctx)
 	// Do NOT set WriteTimeout because /events SSE streams must stay open indefinitely.
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/models"
@@ -51,9 +52,25 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
 
-	if _, err := pool.Exec(ctx, initMigrationSQL); err != nil {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("begin migration tx: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('ghostuser:migrations:001', 0))`); err != nil {
+		_ = tx.Rollback(ctx)
+		pool.Close()
+		return nil, fmt.Errorf("acquire migration advisory lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, initMigrationSQL); err != nil {
+		_ = tx.Rollback(ctx)
 		pool.Close()
 		return nil, fmt.Errorf("run migration 001_init.sql: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		_ = tx.Rollback(ctx)
+		pool.Close()
+		return nil, fmt.Errorf("commit migration 001_init.sql: %w", err)
 	}
 	return &PostgresStore{pool: pool}, nil
 }
@@ -141,7 +158,7 @@ func (p *PostgresStore) CountRuns(ctx context.Context) (int, error) {
 	return count, err
 }
 
-func (p *PostgresStore) ReapStaleRuns(ctx context.Context, reason string) (int, error) {
+func (p *PostgresStore) ReapStaleRuns(ctx context.Context, olderThan time.Duration, reason string) (int, error) {
 	if reason == "" {
 		reason = "interrupted by control-plane restart"
 	}
@@ -151,7 +168,14 @@ func (p *PostgresStore) ReapStaleRuns(ctx context.Context, reason string) (int, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, `SELECT id, payload FROM runs WHERE status = 'running' FOR UPDATE`)
+	now := time.Now().UTC()
+	var rows pgx.Rows
+	if olderThan > 0 {
+		cutoff := now.Add(-olderThan)
+		rows, err = tx.Query(ctx, `SELECT id, payload FROM runs WHERE status = 'running' AND created_at <= $1 FOR UPDATE`, cutoff)
+	} else {
+		rows, err = tx.Query(ctx, `SELECT id, payload FROM runs WHERE status = 'running' FOR UPDATE`)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -181,11 +205,18 @@ func (p *PostgresStore) ReapStaleRuns(ctx context.Context, reason string) (int, 
 		return 0, nil
 	}
 
-	now := time.Now().UTC()
 	for _, item := range stale {
 		var rec models.RunRecord
 		if uErr := json.Unmarshal(item.raw, &rec); uErr != nil {
-			rec = models.RunRecord{ID: item.id}
+			log.Printf("warning: run %s has corrupt payload during reap; preserving raw payload: %v", item.id, uErr)
+			if _, err := tx.Exec(
+				ctx,
+				`UPDATE runs SET status = 'failed', gate_passed = FALSE, completed_at = $2 WHERE id = $1`,
+				item.id, now,
+			); err != nil {
+				return 0, err
+			}
+			continue
 		}
 		rec.Status = "failed"
 		rec.GatePassed = false

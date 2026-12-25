@@ -824,3 +824,107 @@ func TestTriggerRunNormalizesPRGateModeForPersonasRunner(t *testing.T) {
 		t.Fatalf("expected passed ModePRGate run, got mode=%q status=%q gate=%v reasons=%v", res.Mode, res.Status, res.GatePassed, res.GateReport.Reasons)
 	}
 }
+
+func TestTriggerRunQueueLimitAndCanceledWaiter(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		targetURL, _ := req["target_url"].(string)
+		_ = json.NewEncoder(w).Encode(models.PersonasRunnerResponse{
+			RunID:      runID,
+			TargetURL:  targetURL,
+			Status:     "passed",
+			DurationMs: 10,
+			Results:    buildMockPersonaResults(req),
+		})
+	}))
+	defer personasSrv.Close()
+
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		targetURL, _ := req["target_url"].(string)
+		_ = json.NewEncoder(w).Encode(models.APISuiteResponse{
+			RunID:      runID,
+			TargetURL:  targetURL,
+			Status:     "passed",
+			DurationMs: 10,
+			Steps:      []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 10}},
+		})
+	}))
+	defer apiSrv.Close()
+
+	store := db.NewMemoryStore()
+	defer store.Close()
+	orch := New(config.Config{
+		TargetURL:              "http://127.0.0.1:3000",
+		PersonasURL:            personasSrv.URL,
+		APISuiteURL:            apiSrv.URL,
+		ArtifactsDir:           t.TempDir(),
+		ArtifactsRetentionRuns: 10,
+	}, store, nil, nil)
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := orch.TriggerRun(context.Background(), TriggerOptions{Mode: models.ModeFull})
+		firstDone <- err
+	}()
+	<-started
+
+	// Fill all 4 waiter slots and cancel them while the first run is blocked.
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	waitErrs := make(chan error, maxPendingRuns)
+	for i := 0; i < maxPendingRuns; i++ {
+		go func() {
+			_, err := orch.TriggerRun(waitCtx, TriggerOptions{Mode: models.ModeFull})
+			waitErrs <- err
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for orch.pendingRuns.Load() < maxPendingRuns && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := orch.pendingRuns.Load(); got != maxPendingRuns {
+		close(release)
+		t.Fatalf("expected %d pending waiters, got %d", maxPendingRuns, got)
+	}
+
+	// 5th concurrent waiter gets ErrRunQueueFull immediately.
+	if _, err := orch.TriggerRun(context.Background(), TriggerOptions{Mode: models.ModeFull}); !errors.Is(err, ErrRunQueueFull) {
+		close(release)
+		t.Fatalf("expected ErrRunQueueFull on overflow waiter, got %v", err)
+	}
+
+	waitCancel()
+	for i := 0; i < maxPendingRuns; i++ {
+		if err := <-waitErrs; !errors.Is(err, context.Canceled) {
+			close(release)
+			t.Fatalf("expected canceled waiter error, got %v", err)
+		}
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first run failed: %v", err)
+	}
+
+	cnt, err := store.CountRuns(context.Background())
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected exactly 1 persisted run (zero canceled/overflow runs), got %d err=%v", cnt, err)
+	}
+	defCnt, err := store.CountDefects(context.Background())
+	if err != nil || defCnt != 0 {
+		t.Fatalf("expected 0 defects saved, got %d err=%v", defCnt, err)
+	}
+}
+

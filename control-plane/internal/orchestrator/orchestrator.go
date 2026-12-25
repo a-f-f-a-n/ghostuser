@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ghostuser/control-plane/internal/config"
@@ -28,6 +28,10 @@ import (
 	"go.opentelemetry.io/otel/codes"
 )
 
+var ErrRunQueueFull = errors.New("too many concurrent run triggers queued")
+
+const maxPendingRuns = 4
+
 type Orchestrator struct {
 	cfg           config.Config
 	store         db.Store
@@ -35,7 +39,8 @@ type Orchestrator struct {
 	broker        *sse.Broker
 	runnerClient  *http.Client
 	controlClient *http.Client
-	runMu         sync.Mutex
+	runSem        chan struct{}
+	pendingRuns   atomic.Int32
 }
 
 func New(cfg config.Config, store db.Store, metrics *telemetry.Metrics, broker *sse.Broker) *Orchestrator {
@@ -51,6 +56,7 @@ func New(cfg config.Config, store db.Store, metrics *telemetry.Metrics, broker *
 		broker:        broker,
 		runnerClient:  &http.Client{Timeout: 120 * time.Second, Transport: transport},
 		controlClient: &http.Client{Timeout: 10 * time.Second, Transport: transport},
+		runSem:        make(chan struct{}, 1),
 	}
 }
 
@@ -93,8 +99,27 @@ func hasFailedComponent(run models.RunRecord) bool {
 }
 
 func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (models.RunRecord, error) {
-	o.runMu.Lock()
-	defer o.runMu.Unlock()
+	if o.pendingRuns.Add(1) > maxPendingRuns {
+		o.pendingRuns.Add(-1)
+		return models.RunRecord{}, ErrRunQueueFull
+	}
+	acquired := false
+	defer func() {
+		if !acquired {
+			o.pendingRuns.Add(-1)
+		}
+	}()
+	select {
+	case o.runSem <- struct{}{}:
+		acquired = true
+		o.pendingRuns.Add(-1)
+		defer func() { <-o.runSem }()
+	case <-ctx.Done():
+		return models.RunRecord{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return models.RunRecord{}, err
+	}
 
 	if opts.Branch == "" {
 		opts.Branch = "main"

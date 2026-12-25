@@ -200,12 +200,20 @@ func TestMemoryStoreReapStaleRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reaped, err := st.ReapStaleRuns(ctx, "interrupted by control-plane restart")
+	// Fresh running run should be spared when olderThan threshold is set.
+	if err := st.SaveRun(ctx, models.RunRecord{
+		ID:        "run-fresh",
+		Status:    "running",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reaped, err := st.ReapStaleRuns(ctx, time.Minute, "interrupted by control-plane restart")
 	if err != nil {
 		t.Fatalf("ReapStaleRuns failed: %v", err)
 	}
 	if reaped != 1 {
-		t.Fatalf("expected 1 reaped run, got %d", reaped)
+		t.Fatalf("expected 1 stale run reaped (fresh spared), got %d", reaped)
 	}
 
 	stale, err := st.GetRun(ctx, "run-stale-1")
@@ -219,6 +227,11 @@ func TestMemoryStoreReapStaleRuns(t *testing.T) {
 		t.Fatalf("expected reap reason in GateReport, got %+v", stale.GateReport.Reasons)
 	}
 
+	fresh, err := st.GetRun(ctx, "run-fresh")
+	if err != nil || fresh.Status != "running" {
+		t.Fatalf("expected fresh running run spared, got %+v err=%v", fresh, err)
+	}
+
 	passed, err := st.GetRun(ctx, "run-passed")
 	if err != nil {
 		t.Fatalf("GetRun passed: %v", err)
@@ -227,9 +240,14 @@ func TestMemoryStoreReapStaleRuns(t *testing.T) {
 		t.Fatalf("expected passed run untouched, got %+v", passed)
 	}
 
-	again, err := st.ReapStaleRuns(ctx, "interrupted by control-plane restart")
-	if err != nil || again != 0 {
-		t.Fatalf("expected 0 reaped on second call, got count=%d err=%v", again, err)
+	// olderThan == 0 reaps remaining fresh running run.
+	again, err := st.ReapStaleRuns(ctx, 0, "interrupted by control-plane restart")
+	if err != nil || again != 1 {
+		t.Fatalf("expected 1 reaped when olderThan=0, got count=%d err=%v", again, err)
+	}
+	noneLeft, err := st.ReapStaleRuns(ctx, 0, "interrupted by control-plane restart")
+	if err != nil || noneLeft != 0 {
+		t.Fatalf("expected 0 reaped on final call, got count=%d err=%v", noneLeft, err)
 	}
 }
 
