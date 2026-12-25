@@ -275,7 +275,7 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, opts TriggerOptions) (mod
 		run.GateReport.Reasons = append(run.GateReport.Reasons, `personas runner declared aggregate status "failed"`)
 	}
 	run.GatePassed = run.GateReport.Passed
-	if len(run.Defects) == 0 && pResult.err == nil && aResult.err == nil && !personasAggregateFailed && run.GatePassed && !hasFailedComponent(run) {
+	if pResult.err == nil && aResult.err == nil && !personasAggregateFailed && run.GatePassed && !hasFailedComponent(run) && !triage.HasBlockingDefect(run.Defects) {
 		run.Status = "passed"
 	} else {
 		run.Status = "failed"

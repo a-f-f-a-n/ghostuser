@@ -160,6 +160,9 @@ func runReplay(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if strings.TrimSpace(*runID) == "" || strings.TrimSpace(*persona) == "" {
 		return fmt.Errorf("both --run-id and --persona are required")
 	}
@@ -189,6 +192,9 @@ func runReplay(args []string) error {
 	var manifest map[string]any
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return fmt.Errorf("parse replay manifest: %w", err)
+	}
+	if manifest == nil {
+		return fmt.Errorf("invalid replay manifest %s: expected JSON object, got null", manifestPath)
 	}
 
 	targetURL := strings.TrimSpace(*targetOverride)
@@ -296,6 +302,9 @@ func runReplay(args []string) error {
 		var parsed models.PersonasRunnerResponse
 		if err := json.Unmarshal(respBytes, &parsed); err != nil {
 			return fmt.Errorf("parse replay response: %w", err)
+		}
+		if err := triage.ValidatePersonasReportForRun(parsed, iterRunID, targetURL, []string{*persona}); err != nil {
+			return fmt.Errorf("invalid replay response from personas runner: %w", err)
 		}
 
 		lastParsed = parsed

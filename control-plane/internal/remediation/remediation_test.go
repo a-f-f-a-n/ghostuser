@@ -552,3 +552,97 @@ func TestCircuitBreakerMultiInstanceConcurrency(t *testing.T) {
 	})
 }
 
+func TestCircuitBreakerTransitionMatrix(t *testing.T) {
+	ctx := context.Background()
+	policy := Policy{MaxFailures: 3, Window: 60 * time.Second, Cooldown: 120 * time.Second}
+
+	states := []string{"closed", "open", "half_open"}
+	outcomes := []string{"success", "failure"}
+	windows := []struct {
+		name    string
+		elapsed time.Duration
+	}{
+		{name: "within_window", elapsed: 10 * time.Second},
+		{name: "window_expired", elapsed: 90 * time.Second},
+	}
+
+	for _, stName := range states {
+		for _, outcome := range outcomes {
+			for _, win := range windows {
+				t.Run(stName+"_"+outcome+"_"+win.name, func(t *testing.T) {
+					st := db.NewMemoryStore()
+					defer st.Close()
+					t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+					now := t0
+					cb := NewCircuitBreaker(NewStoreBackend(st)).WithClock(func() time.Time { return now })
+
+					// Seed initial state explicitly.
+					switch stName {
+					case "closed":
+						_, err := cb.Record(ctx, "svc", "failure", policy)
+						if err != nil {
+							t.Fatal(err)
+						}
+					case "open":
+						for i := 0; i < policy.MaxFailures; i++ {
+							if _, err := cb.Record(ctx, "svc", "failure", policy); err != nil {
+								t.Fatal(err)
+							}
+						}
+					case "half_open":
+						for i := 0; i < policy.MaxFailures; i++ {
+							if _, err := cb.Record(ctx, "svc", "failure", policy); err != nil {
+								t.Fatal(err)
+							}
+						}
+						now = t0.Add(policy.Cooldown)
+						allowed, view, err := cb.Check(ctx, "svc", policy)
+						if err != nil || !allowed || view.State != "half_open" {
+							t.Fatalf("failed to enter half_open: allowed=%v view=%+v err=%v", allowed, view, err)
+						}
+						t0 = now
+					}
+
+					now = t0.Add(win.elapsed)
+					got, err := cb.Record(ctx, "svc", outcome, policy)
+					if err != nil {
+						t.Fatalf("Record failed: %v", err)
+					}
+
+					if outcome == "success" {
+						if got.State != "closed" || got.ConsecutiveFailures != 0 || got.FailuresInWindow != 0 || got.OpenedAt != nil {
+							t.Fatalf("expected clean closed state on success, got %+v", got)
+						}
+						return
+					}
+
+					// outcome == "failure"
+					if stName == "closed" {
+						if got.State != "closed" {
+							t.Fatalf("expected closed with 2 < MaxFailures(3), got %+v", got)
+						}
+						wantWin := 2
+						if win.name == "window_expired" {
+							wantWin = 1
+						}
+						if got.FailuresInWindow != wantWin {
+							t.Fatalf("expected failures_in_window=%d, got %d", wantWin, got.FailuresInWindow)
+						}
+						return
+					}
+
+					// open or half_open + failure MUST stay/re-open and refresh OpenedAt (never flip to closed).
+					if got.State != "open" {
+						t.Fatalf("expected %s + failure (%s) to stay open, got %+v", stName, win.name, got)
+					}
+					if got.OpenedAt == nil || !got.OpenedAt.Equal(now) {
+						t.Fatalf("expected OpenedAt refreshed to %v, got %v", now, got.OpenedAt)
+					}
+					if got.HalfOpenSince != nil {
+						t.Fatalf("expected HalfOpenSince cleared, got %v", got.HalfOpenSince)
+					}
+				})
+			}
+		}
+	}
+}

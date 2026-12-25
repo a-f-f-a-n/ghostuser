@@ -31,6 +31,9 @@ func runGate(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if strings.TrimSpace(*personasPath) == "" && strings.TrimSpace(*apiPath) == "" {
 		return fmt.Errorf("at least one of --personas-report or --api-report is required")
 	}
@@ -151,7 +154,7 @@ func runGate(args []string) error {
 		}
 		expectedKeys := make([]string, 0, len(run.PersonaResults)+1)
 		for _, pr := range run.PersonaResults {
-			expectedKeys = append(expectedKeys, "persona:"+pr.Persona)
+			expectedKeys = append(expectedKeys, "persona:"+strings.TrimSpace(pr.Persona))
 		}
 		if run.APIResult != nil {
 			expectedKeys = append(expectedKeys, "suite:api-fuzzer")
@@ -159,6 +162,9 @@ func runGate(args []string) error {
 		if !(*allowEmptyBaseline && len(baselines) == 0) {
 			if err := triage.ValidateBaselines(baselines, expectedKeys, strings.TrimSpace(*baselineBranch)); err != nil {
 				return fmt.Errorf("invalid baseline %s: %w", *baselinePath, err)
+			}
+			if err := triage.ValidateRunCoversBaselines(baselines, expectedKeys); err != nil {
+				return fmt.Errorf("incomplete run coverage for baseline %s: %w", *baselinePath, err)
 			}
 		}
 	}
@@ -187,7 +193,7 @@ func runGate(args []string) error {
 			}
 		}
 	}
-	if len(run.Defects) == 0 && run.GatePassed && !hasFailedComponent {
+	if run.GatePassed && !hasFailedComponent && !triage.HasBlockingDefect(run.Defects) {
 		run.Status = "passed"
 	} else {
 		run.Status = "failed"

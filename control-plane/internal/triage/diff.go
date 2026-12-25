@@ -180,6 +180,9 @@ func ValidatePersonasReport(resp models.PersonasRunnerResponse) error {
 		if name == "" {
 			return fmt.Errorf("personas report entry %d missing persona name", i)
 		}
+		if pr.Persona != name {
+			return fmt.Errorf("personas report entry %d has untrimmed persona name %q", i, pr.Persona)
+		}
 		if seen[name] {
 			return fmt.Errorf("personas report contains duplicate persona %q", name)
 		}
@@ -276,6 +279,7 @@ func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.Baselin
 	baselines := make([]models.BaselineMetric, 0, len(run.PersonaResults)+1)
 
 	for _, pr := range run.PersonaResults {
+		pName := strings.TrimSpace(pr.Persona)
 		fps := make([]string, 0, len(pr.Defects))
 		a11yCrit := 0
 		for _, d := range pr.Defects {
@@ -284,12 +288,14 @@ func BuildBaselinesFromRun(run models.RunRecord, branch string) []models.Baselin
 				fp = ComputeFingerprint(d)
 			}
 			fps = append(fps, fp)
-			if d.Category == "accessibility" && (d.Severity == "critical" || d.Severity == "high") {
+			cat := strings.ToLower(strings.TrimSpace(d.Category))
+			sev := strings.ToLower(strings.TrimSpace(d.Severity))
+			if cat == "accessibility" && (sev == "critical" || sev == "high") {
 				a11yCrit++
 			}
 		}
 		baselines = append(baselines, models.BaselineMetric{
-			Key:               "persona:" + pr.Persona,
+			Key:               "persona:" + pName,
 			Branch:            branch,
 			SourceRunID:       run.ID,
 			P95LatencyMs:      ComputeP95Ms(pr.Steps),
@@ -393,6 +399,40 @@ func ValidateBaselines(baselines []models.BaselineMetric, expectedKeys []string,
 	return nil
 }
 
+func ValidateRunCoversBaselines(baselines []models.BaselineMetric, runKeys []string) error {
+	covered := make(map[string]bool, len(runKeys))
+	for _, rk := range runKeys {
+		if key := strings.TrimSpace(rk); key != "" {
+			covered[key] = true
+		}
+	}
+	for _, b := range baselines {
+		key := strings.TrimSpace(b.Key)
+		if key == "" {
+			continue
+		}
+		if !covered[key] {
+			return fmt.Errorf("run missing required coverage for baseline subject %q", key)
+		}
+	}
+	return nil
+}
+
+func HasBlockingDefect(defects []models.DefectFinding) bool {
+	for _, d := range defects {
+		if d.IsNewRegression {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(d.Severity), "critical") {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(d.Category), "schema_drift") {
+			return true
+		}
+	}
+	return false
+}
+
 func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) models.GateReport {
 	if run == nil {
 		return models.GateReport{
@@ -452,17 +492,19 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 		if d.Fingerprint == "" {
 			d.Fingerprint = ComputeFingerprint(*d)
 		}
+		sev := strings.ToLower(strings.TrimSpace(d.Severity))
+		cat := strings.ToLower(strings.TrimSpace(d.Category))
 		isNew := !knownFPs[d.Fingerprint]
 		d.IsNewRegression = isNew
-		if d.Severity == "critical" {
+		if sev == "critical" {
 			criticalDefects++
 		}
-		if d.Category == "schema_drift" {
+		if cat == "schema_drift" {
 			report.SchemaDriftCount++
 		}
 		if isNew {
 			report.NewDefectsCount++
-			if d.Category == "accessibility" && (d.Severity == "critical" || d.Severity == "high") {
+			if cat == "accessibility" && (sev == "critical" || sev == "high") {
 				report.NewA11yCritical++
 			}
 		}
@@ -544,7 +586,7 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 
 	// 2. Compare per-persona p95 latency and Core Web Vitals against baseline (>25% regression)
 	for _, pr := range run.PersonaResults {
-		subject := "persona:" + pr.Persona
+		subject := "persona:" + strings.TrimSpace(pr.Persona)
 		base, hasBase := baseByKey[subject]
 		if hasBase && invalidBaseKeys[subject] {
 			hasBase = false
@@ -568,16 +610,27 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 
 		if !hasInvalidStepDuration {
 			curP95 := ComputeP95Ms(pr.Steps)
-			if hasBase && base.P95LatencyMs > 0 {
-				deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
-				regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+			if hasBase {
+				deltaPct := 0.0
+				regressed := false
+				rule := "<= +25% (and >200ms delta)"
+				if base.P95LatencyMs == 0 {
+					if curP95 > 0 {
+						deltaPct = 100.0
+					}
+					regressed = curP95 > 200
+					rule = "<= 200ms (from 0ms baseline)"
+				} else {
+					deltaPct = ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
+					regressed = curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+				}
 				diffs = append(diffs, models.MetricDiff{
 					Subject:       subject,
 					Metric:        "p95_latency_ms",
 					BaselineValue: base.P95LatencyMs,
 					CurrentValue:  curP95,
 					DeltaPercent:  math.Round(deltaPct*10) / 10,
-					ThresholdRule: "<= +25% (and >200ms delta)",
+					ThresholdRule: rule,
 					Regressed:     regressed,
 				})
 				if regressed {
@@ -721,16 +774,27 @@ func EvaluateGate(run *models.RunRecord, baselines []models.BaselineMetric) mode
 
 		if !hasInvalidAPIStepDuration {
 			curP95 := ComputeEndpointP95Ms(run.APIResult.Steps)
-			if hasBase && base.P95LatencyMs > 0 {
-				deltaPct := ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
-				regressed := curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+			if hasBase {
+				deltaPct := 0.0
+				regressed := false
+				rule := "<= +25% (and >200ms delta)"
+				if base.P95LatencyMs == 0 {
+					if curP95 > 0 {
+						deltaPct = 100.0
+					}
+					regressed = curP95 > 200
+					rule = "<= 200ms (from 0ms baseline)"
+				} else {
+					deltaPct = ((curP95 - base.P95LatencyMs) / base.P95LatencyMs) * 100
+					regressed = curP95 > base.P95LatencyMs*1.25 && (curP95-base.P95LatencyMs) > 200
+				}
 				diffs = append(diffs, models.MetricDiff{
 					Subject:       subject,
 					Metric:        "p95_latency_ms",
 					BaselineValue: base.P95LatencyMs,
 					CurrentValue:  curP95,
 					DeltaPercent:  math.Round(deltaPct*10) / 10,
-					ThresholdRule: "<= +25% (and >200ms delta)",
+					ThresholdRule: rule,
 					Regressed:     regressed,
 				})
 				if regressed {
@@ -787,9 +851,9 @@ func BuildQATestPlan(defects []models.DefectFinding) []models.QATestPlanItem {
 	}
 
 	for _, d := range defects {
-		if d.Severity == "critical" || d.IsNewRegression {
+		if strings.EqualFold(strings.TrimSpace(d.Severity), "critical") || d.IsNewRegression {
 			plan = append(plan, models.QATestPlanItem{
-				Area:         "Regression Guard [" + d.Category + "]",
+				Area:         "Regression Guard [" + strings.ToLower(strings.TrimSpace(d.Category)) + "]",
 				Priority:     "P0",
 				Scenario:     d.Title,
 				Endpoint:     d.Endpoint,

@@ -36,11 +36,11 @@ export async function runSubwayTunnelPersona(opts: {
   let detachRoute: (() => void) | undefined;
 
   try {
-    const latencyMs = opts.replayManifest?.network_fault_schedule.cdp_latency_ms ?? 120;
-    const cpuRate = opts.replayManifest?.network_fault_schedule.cdp_cpu_rate ?? 2;
-    const lossProbability = opts.replayManifest?.network_fault_schedule.loss_probability ?? 0.15;
+    const latencyMs = opts.replayManifest?.network_fault_schedule?.cdp_latency_ms ?? 120;
+    const cpuRate = opts.replayManifest?.network_fault_schedule?.cdp_cpu_rate ?? 2;
+    const lossProbability = opts.replayManifest?.network_fault_schedule?.loss_probability ?? 0.15;
     const maxJitterMs =
-      opts.replayManifest?.network_fault_schedule.max_jitter_ms ?? (opts.mode === 'canary' ? 400 : 2000);
+      opts.replayManifest?.network_fault_schedule?.max_jitter_ms ?? (opts.mode === 'canary' ? 400 : 2000);
     bundle.cdpConfig = { latencyMs, cpuRate, lossProbability, maxJitterMs };
 
     await enableCdpNetworkAndCpuChaos(context, page, { latencyMs, cpuRate });
@@ -77,7 +77,7 @@ export async function runSubwayTunnelPersona(opts: {
         maxJitterMs,
         seed: bundle.seed,
         recordedSchedule: bundle.faultSchedule,
-        replaySchedule: opts.replayManifest?.network_fault_schedule.events,
+        replaySchedule: opts.replayManifest?.network_fault_schedule?.events,
         startTimeMs: bundle.startMs,
       },
       () => {

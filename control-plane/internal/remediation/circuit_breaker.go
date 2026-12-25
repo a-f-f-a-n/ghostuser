@@ -489,7 +489,7 @@ func (cb *CircuitBreaker) Record(ctx context.Context, target, outcome string, po
 			failures = append(failures, now)
 			rec.FailureTimestamps = failures
 			rec.ConsecutiveFailures++
-			if priorState == "half_open" || len(failures) >= policy.MaxFailures {
+			if priorState == "open" || priorState == "half_open" || len(failures) >= policy.MaxFailures {
 				rec.State = "open"
 				t := now
 				rec.OpenedAt = &t

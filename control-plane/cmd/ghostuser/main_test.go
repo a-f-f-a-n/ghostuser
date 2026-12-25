@@ -53,7 +53,11 @@ func TestRunReplayRestoresChaosAndForwardsManifest(t *testing.T) {
 	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/run" {
 			var body map[string]any
+			runID := "replay-run-123"
 			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+				if rid, ok := body["run_id"].(string); ok && rid != "" {
+					runID = rid
+				}
 				if body["seed"] == float64(20261208) &&
 					body["replay_manifest"] != nil &&
 					body["mode"] == "canary" &&
@@ -62,7 +66,7 @@ func TestRunReplayRestoresChaosAndForwardsManifest(t *testing.T) {
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"run_id":"replay-run-123","target_url":"` + targetSrv.URL + `","status":"failed","duration_ms":120,"trace_id":"abc","results":[{"persona":"subway-tunnel","status":"failed","duration_ms":120,"trace_id":"abc","traceparent":"00-abc-def-01","steps":[],"defects":[],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":0},"console_errors":0,"broken_assets":0}]}`))
+			_, _ = w.Write([]byte(`{"run_id":"` + runID + `","target_url":"` + targetSrv.URL + `","status":"failed","duration_ms":120,"trace_id":"abc","results":[{"persona":"subway-tunnel","status":"failed","duration_ms":120,"trace_id":"abc","traceparent":"00-abc-def-01","steps":[{"persona":"subway-tunnel","step_name":"double_submit","status":"failed","duration_ms":120}],"defects":[],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":0},"console_errors":0,"broken_assets":0}]}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -197,13 +201,19 @@ func TestRunReplayVerifyMultiIterationFidelity(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		runID, _ := req["run_id"].(string)
+		if runID == "" {
+			runID = "rep"
+		}
 		n := iterCall.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if failSecondIter.Load() && n%2 == 0 {
-			_, _ = w.Write([]byte(`{"run_id":"rep","target_url":"` + targetSrv.URL + `","status":"passed","duration_ms":90,"trace_id":"t2","results":[{"persona":"subway-tunnel","status":"passed","duration_ms":90,"trace_id":"t2","traceparent":"00-t2-s2-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"passed","duration_ms":50}],"defects":[],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
+			_, _ = w.Write([]byte(`{"run_id":"` + runID + `","target_url":"` + targetSrv.URL + `","status":"passed","duration_ms":90,"trace_id":"t2","results":[{"persona":"subway-tunnel","status":"passed","duration_ms":90,"trace_id":"t2","traceparent":"00-t2-s2-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"passed","duration_ms":50}],"defects":[],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"run_id":"rep","target_url":"` + targetSrv.URL + `","status":"failed","duration_ms":110,"trace_id":"t1","results":[{"persona":"subway-tunnel","status":"failed","duration_ms":110,"trace_id":"t1","traceparent":"00-t1-s1-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"failed","duration_ms":70}],"defects":[{"persona":"subway-tunnel","category":"idempotency","severity":"critical","title":"Duplicate debit","endpoint":"/api/transfers","selector":"#transfer-submit","stack_trace":"double debit stack"}],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
+		_, _ = w.Write([]byte(`{"run_id":"` + runID + `","target_url":"` + targetSrv.URL + `","status":"failed","duration_ms":110,"trace_id":"t1","results":[{"persona":"subway-tunnel","status":"failed","duration_ms":110,"trace_id":"t1","traceparent":"00-t1-s1-01","steps":[{"persona":"subway-tunnel","step_name":"login","status":"passed","duration_ms":40},{"persona":"subway-tunnel","step_name":"double_submit","status":"failed","duration_ms":70}],"defects":[{"persona":"subway-tunnel","category":"idempotency","severity":"critical","title":"Duplicate debit","endpoint":"/api/transfers","selector":"#transfer-submit","stack_trace":"double debit stack"}],"vitals":{"lcp_ms":100,"cls":0,"inp_ms":10},"console_errors":0,"broken_assets":0}]}`))
 	}))
 	defer personasSrv.Close()
 
@@ -693,5 +703,145 @@ func TestRunGateRejectsNullEmptyIncompleteAndDuplicateBaselines(t *testing.T) {
 	}
 }
 
+func TestRunGatePhase2CoverageArgsAndKnownLowDefect(t *testing.T) {
+	tmpDir := t.TempDir()
+	mdOut := filepath.Join(tmpDir, "out.md")
+	planOut := filepath.Join(tmpDir, "plan.md")
 
+	// 1. Extra positional argument rejected
+	if err := runGate([]string{"unexpected-arg", "--api-report", "missing.json"}); err == nil {
+		t.Fatal("expected runGate to reject unexpected positional arguments")
+	}
 
+	// 2. Partial run (1 persona, no api) rejected against multi-subject baseline (#9)
+	onePersonaPath := filepath.Join(tmpDir, "one-persona.json")
+	if err := os.WriteFile(onePersonaPath, []byte(`{"run_id":"r-cov","target_url":"http://127.0.0.1:3000","status":"passed","results":[{"persona":"subway-tunnel","status":"passed","steps":[{"persona":"subway-tunnel","step_name":"load","status":"passed","duration_ms":20}],"defects":[]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	multiBasePath := filepath.Join(tmpDir, "multi-base.json")
+	if err := os.WriteFile(multiBasePath, []byte(`[{"key":"persona:subway-tunnel","branch":"main","p95_latency_ms":50},{"key":"suite:api-fuzzer","branch":"main","p95_latency_ms":30}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", onePersonaPath,
+		"--baseline", multiBasePath,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err == nil {
+		t.Fatal("expected runGate to reject run missing suite:api-fuzzer required by baseline")
+	}
+
+	// 3. Known baselined low defect with passing steps passes consistently (exit nil) and still refuses --export-baseline (#13)
+	knownLow := models.DefectFinding{
+		Code:       "FUNCTIONAL_MINOR_NOTE",
+		Persona:    "subway-tunnel",
+		Category:   "functional",
+		Severity:   "low",
+		Title:      "Minor cosmetic note",
+		Endpoint:   "/transfers",
+		StackTrace: "minor",
+	}
+	lowFP := triage.ComputeFingerprint(knownLow)
+	lowBaseBytes, _ := json.Marshal([]models.BaselineMetric{
+		{
+			Key:               "persona:subway-tunnel",
+			Branch:            "main",
+			P95LatencyMs:      100,
+			KnownFingerprints: []string{lowFP},
+		},
+	})
+	lowBasePath := filepath.Join(tmpDir, "low-base.json")
+	if err := os.WriteFile(lowBasePath, lowBaseBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lowRepBytes, _ := json.Marshal(models.PersonasRunnerResponse{
+		RunID:     "r-low",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{
+				Persona: "subway-tunnel",
+				Status:  "passed",
+				Steps:   []models.StepResult{{Persona: "subway-tunnel", StepName: "load", Status: "passed", DurationMs: 20}},
+				Defects: []models.DefectFinding{knownLow},
+			},
+		},
+	})
+	lowRepPath := filepath.Join(tmpDir, "low-rep.json")
+	if err := os.WriteFile(lowRepPath, lowRepBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runGate([]string{
+		"--personas-report", lowRepPath,
+		"--baseline", lowBasePath,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+	}); err != nil {
+		t.Fatalf("expected known baselined low defect with passing steps to pass gate consistently, got %v", err)
+	}
+	exportOut := filepath.Join(tmpDir, "export-low.json")
+	if err := runGate([]string{
+		"--personas-report", lowRepPath,
+		"--baseline", lowBasePath,
+		"--markdown-out", mdOut,
+		"--testplan-out", planOut,
+		"--export-baseline", exportOut,
+	}); err == nil {
+		t.Fatal("expected --export-baseline to refuse run containing defects")
+	}
+}
+
+func TestRunReplayRejectsNullManifestArgsAndInvalidResponses(t *testing.T) {
+	tmpArt := t.TempDir()
+	runDir := filepath.Join(tmpArt, "run-bad-replay")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Extra positional arg rejected
+	if err := runReplay([]string{"extra", "--run-id", "run-bad-replay", "--persona", "subway-tunnel"}); err == nil {
+		t.Fatal("expected runReplay to reject unexpected positional arguments")
+	}
+
+	// JSON null manifest rejected
+	if err := os.WriteFile(filepath.Join(runDir, "subway-tunnel_replay.json"), []byte("null"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runReplay([]string{
+		"--run-id", "run-bad-replay",
+		"--persona", "subway-tunnel",
+		"--artifacts-dir", tmpArt,
+		"--restore-chaos=false",
+	}); err == nil {
+		t.Fatal("expected runReplay to reject JSON null manifest")
+	}
+
+	// Valid manifest against invalid runner responses (`{}` and `{"status":"passed","results":[]}`)
+	var mockResp string
+	personasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(mockResp))
+	}))
+	defer personasSrv.Close()
+
+	validManifest := `{"schema_version":"2.0","run_id":"run-bad-replay","persona":"subway-tunnel","target_url":"http://127.0.0.1:3000","random_seed":123}`
+	if err := os.WriteFile(filepath.Join(runDir, "subway-tunnel_replay.json"), []byte(validManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"empty_object":  `{}`,
+		"empty_results": `{"run_id":"x","target_url":"http://127.0.0.1:3000","status":"passed","results":[]}`,
+	} {
+		mockResp = body
+		if err := runReplay([]string{
+			"--run-id", "run-bad-replay",
+			"--persona", "subway-tunnel",
+			"--artifacts-dir", tmpArt,
+			"--personas-url", personasSrv.URL,
+			"--restore-chaos=false",
+			"--verify",
+		}); err == nil {
+			t.Fatalf("expected runReplay --verify to reject %s runner response", name)
+		}
+	}
+}

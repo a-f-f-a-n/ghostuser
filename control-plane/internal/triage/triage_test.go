@@ -836,4 +836,126 @@ func TestValidateBaselinesAndEvaluateGateDuplicateInvalidRejection(t *testing.T)
 	}
 }
 
+func TestPhase2GateIntegrityInvariants(t *testing.T) {
+	// 1. ValidatePersonasReport rejects untrimmed persona names
+	if err := ValidatePersonasReport(models.PersonasRunnerResponse{
+		RunID:     "r1",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Results: []models.PersonaRunResult{
+			{Persona: " subway-tunnel ", Status: "passed", Steps: []models.StepResult{{StepName: "s", Status: "passed", DurationMs: 10}}},
+		},
+	}); err == nil {
+		t.Fatal("expected untrimmed persona name to be rejected")
+	}
 
+	// 2. ValidateRunCoversBaselines enforces run >= baselines
+	fullBase := []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 100},
+		{Key: "suite:api-fuzzer", Branch: "main", P95LatencyMs: 40},
+	}
+	if err := ValidateRunCoversBaselines(fullBase, []string{"persona:subway-tunnel"}); err == nil {
+		t.Fatal("expected ValidateRunCoversBaselines to reject run missing suite:api-fuzzer")
+	}
+	if err := ValidateRunCoversBaselines(fullBase, []string{" persona:subway-tunnel ", "suite:api-fuzzer"}); err != nil {
+		t.Fatalf("expected trimmed matching keys to pass, got %v", err)
+	}
+
+	// 3. base.P95LatencyMs == 0 still checks >200ms threshold for both persona and api-fuzzer
+	zeroPersonaRun := models.RunRecord{
+		ID: "r-zero-p95",
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "subway-tunnel", Status: "passed", Steps: []models.StepResult{{StepName: "load", Status: "passed", DurationMs: 500}}},
+		},
+	}
+	zeroPersonaBase := []models.BaselineMetric{
+		{Key: "persona:subway-tunnel", Branch: "main", P95LatencyMs: 0},
+	}
+	if rep := EvaluateGate(&zeroPersonaRun, zeroPersonaBase); rep.Passed {
+		t.Fatal("expected 500ms persona P95 against 0ms baseline to fail gate")
+	}
+	zeroAPIRun := models.RunRecord{
+		ID: "r-zero-api",
+		APIResult: &models.APISuiteResponse{
+			RunID:     "r-zero-api",
+			TargetURL: "http://127.0.0.1:3000",
+			Status:    "passed",
+			Steps:     []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 500}},
+		},
+	}
+	zeroAPIBase := []models.BaselineMetric{
+		{Key: "suite:api-fuzzer", Branch: "main", P95LatencyMs: 0},
+	}
+	if rep := EvaluateGate(&zeroAPIRun, zeroAPIBase); rep.Passed {
+		t.Fatal("expected 500ms api-fuzzer P95 against 0ms baseline to fail gate")
+	}
+	fastAPIRun := zeroAPIRun
+	fastAPIRun.APIResult = &models.APISuiteResponse{
+		RunID:     "r-zero-api",
+		TargetURL: "http://127.0.0.1:3000",
+		Status:    "passed",
+		Steps:     []models.StepResult{{Persona: "api-fuzzer", StepName: "contract", Status: "passed", DurationMs: 100}},
+	}
+	if rep := EvaluateGate(&fastAPIRun, zeroAPIBase); !rep.Passed {
+		t.Fatalf("expected 100ms api-fuzzer P95 against 0ms baseline to pass gate, got %v", rep.Reasons)
+	}
+
+	// 4. Case-insensitive severity & category floor (CRITICAL, SCHEMA_DRIFT)
+	upperCrit := models.DefectFinding{
+		Code:       "SECURITY_IDOR",
+		Persona:    "race-auth",
+		Category:   "SECURITY",
+		Severity:   " CRITICAL ",
+		Title:      "IDOR",
+		Endpoint:   "/api/orders/:id",
+		StackTrace: "idor",
+	}
+	upperSchema := models.DefectFinding{
+		Code:       "OPENAPI_DRIFT",
+		Persona:    "api-fuzzer",
+		Category:   " SCHEMA_DRIFT ",
+		Severity:   "MEDIUM",
+		Title:      "Drift",
+		Endpoint:   "/api/orders",
+		StackTrace: "drift",
+	}
+	knownBase := []models.BaselineMetric{
+		{
+			Key:               "persona:race-auth",
+			Branch:            "main",
+			KnownFingerprints: []string{ComputeFingerprint(upperCrit), ComputeFingerprint(upperSchema)},
+		},
+	}
+	critRun := models.RunRecord{
+		ID:      "r-upper-crit",
+		Defects: []models.DefectFinding{upperCrit},
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "passed", Steps: []models.StepResult{{StepName: "idor", Status: "passed", DurationMs: 10}}},
+		},
+	}
+	if rep := EvaluateGate(&critRun, knownBase); rep.Passed {
+		t.Fatal("expected uppercase CRITICAL baselined defect to fail gate")
+	}
+	schemaRun := models.RunRecord{
+		ID:      "r-upper-schema",
+		Defects: []models.DefectFinding{upperSchema},
+		PersonaResults: []models.PersonaRunResult{
+			{Persona: "race-auth", Status: "passed", Steps: []models.StepResult{{StepName: "idor", Status: "passed", DurationMs: 10}}},
+		},
+	}
+	if rep := EvaluateGate(&schemaRun, knownBase); rep.Passed {
+		t.Fatal("expected uppercase SCHEMA_DRIFT baselined defect to fail gate")
+	}
+	if !HasBlockingDefect([]models.DefectFinding{{Severity: "CRITICAL"}}) {
+		t.Fatal("expected HasBlockingDefect true for CRITICAL")
+	}
+	if !HasBlockingDefect([]models.DefectFinding{{Category: "SCHEMA_DRIFT"}}) {
+		t.Fatal("expected HasBlockingDefect true for SCHEMA_DRIFT")
+	}
+	if !HasBlockingDefect([]models.DefectFinding{{IsNewRegression: true, Severity: "low"}}) {
+		t.Fatal("expected HasBlockingDefect true for new regression")
+	}
+	if HasBlockingDefect([]models.DefectFinding{{IsNewRegression: false, Severity: "low", Category: "functional"}}) {
+		t.Fatal("expected HasBlockingDefect false for known baselined low functional defect")
+	}
+}

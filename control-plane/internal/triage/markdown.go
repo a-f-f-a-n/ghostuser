@@ -39,6 +39,8 @@ func RenderMarkdownReport(run models.RunRecord, jaegerUIURL string) string {
 	badge := "PASSED"
 	if !run.GateReport.Passed {
 		badge = "FAILED (Regression Gate Blocked)"
+	} else if len(run.Defects) > 0 {
+		badge = "PASSED (Known Baselined Defects Only)"
 	}
 
 	b.WriteString(fmt.Sprintf("## GhostUser Autonomous QA & Reliability Report — **%s**\n\n", badge))
