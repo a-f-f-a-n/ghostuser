@@ -1,7 +1,14 @@
 # Explicit demo-only override that resets NorthStar Ledger's in-memory fixture state
-# via POST /api/reset-data before probes and chaos resets.
+# via POST /api/reset-data before probes and chaos resets, supplies a local demo
+# webhook secret, and pins a deterministic PRNG seed matching CI (20261208).
 # WARNING: Do NOT include this override when targeting non-demo applications.
 services:
+  personas-runner:
+    environment:
+      GHOSTUSER_SEED: "${GHOSTUSER_SEED:-20261208}"
+  api-fuzzer:
+    environment:
+      GHOSTUSER_SEED: "${GHOSTUSER_SEED:-20261208}"
   control-plane:
     environment:
       ALLOW_TARGET_RESET_DATA: "true"
