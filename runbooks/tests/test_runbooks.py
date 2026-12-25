@@ -121,6 +121,53 @@ def test_capture_diagnostics_creates_restricted_bundle(tmp_path: Path) -> None:
         srv.shutdown()
 
 
+def test_capture_diagnostics_uses_curl_config_for_api_key(tmp_path: Path) -> None:
+    script_text = (RUNBOOKS_DIR / "capture_diagnostics.sh").read_text(encoding="utf-8")
+    assert '-H "X-API-Key:' not in script_text
+    assert "-K " in script_text
+
+    seen_headers: dict[str, str] = {}
+
+    class AuthMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/v1/"):
+                seen_headers[self.path] = self.headers.get("X-API-Key", "")
+            raw = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), AuthMockHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = os.environ.copy()
+        env["CONTROL_PLANE_URL"] = base_url
+        env["TARGET_URL"] = base_url
+        env["CONTROL_PLANE_API_KEY"] = "secret-cp-key-123"
+        env["INCIDENTS_DIR"] = str(tmp_path / "incidents")
+        res = subprocess.run(
+            ["bash", str(RUNBOOKS_DIR / "capture_diagnostics.sh")],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        bundle_dir = Path(res.stdout.strip().splitlines()[-1])
+        assert bundle_dir.is_dir()
+        assert seen_headers.get("/api/v1/canary/status") == "secret-cp-key-123"
+        assert seen_headers.get("/api/v1/defects") == "secret-cp-key-123"
+    finally:
+        srv.shutdown()
+
+
+
 def test_auto_remediate_suppresses_when_circuit_open(tmp_path: Path, ghostuser_bin: str) -> None:
     remediations: list[dict[str, Any]] = []
     webhooks: list[dict[str, Any]] = []

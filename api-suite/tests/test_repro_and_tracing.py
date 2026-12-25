@@ -128,3 +128,62 @@ def test_schemathesis_seed_config_and_resolution(monkeypatch) -> None:
     with pytest.raises(ValueError, match="integer"):
         _resolve_seed(True)
 
+
+def test_cookie_redaction_rejects_mixed_real_cookies() -> None:
+    mixed_placeholder = build_curl_repro(
+        "GET",
+        "http://localhost:3000/api/orders",
+        headers={"Cookie": "ns_session=real_secret_value; foo=<bar>"},
+    )
+    assert "Cookie: <COOKIE>" in mixed_placeholder
+    assert "real_secret_value" not in mixed_placeholder
+
+    mixed_expired = build_curl_repro(
+        "GET",
+        "http://localhost:3000/api/orders",
+        headers={"Cookie": "ns_session=real_secret_value; x=expired_invalid_token"},
+    )
+    assert "Cookie: <COOKIE>" in mixed_expired
+    assert "real_secret_value" not in mixed_expired
+
+    safe_placeholder = build_curl_repro(
+        "GET",
+        "http://localhost:3000/api/orders",
+        headers={"Cookie": "ns_session=<COOKIE>"},
+    )
+    assert "Cookie: ns_session=<COOKIE>" in safe_placeholder
+
+    safe_expired = build_curl_repro(
+        "GET",
+        "http://localhost:3000/api/orders",
+        headers={"Cookie": "ns_session=expired_invalid_token_000"},
+    )
+    assert "Cookie: ns_session=expired_invalid_token_000" in safe_expired
+
+
+def test_worker_auth_and_target_origin_allowlist(monkeypatch) -> None:
+    from ghostuser_api.cli import _is_allowed_target_origin, _is_authorized_worker_request
+
+    monkeypatch.delenv("ALLOWED_TARGET_ORIGINS", raising=False)
+    monkeypatch.setenv("TARGET_URL", "http://demo-target:3000")
+    assert _is_allowed_target_origin("http://demo-target:3000/api/health") is True
+    assert _is_allowed_target_origin("http://169.254.169.254/latest/meta-data") is False
+
+    monkeypatch.setenv("ALLOWED_TARGET_ORIGINS", "http://127.0.0.1:3000, https://staging.example.com")
+    assert _is_allowed_target_origin("http://127.0.0.1:3000") is True
+    assert _is_allowed_target_origin("https://staging.example.com:443/app") is True
+    assert _is_allowed_target_origin("http://demo-target:3000") is False
+
+    monkeypatch.setenv("ALLOWED_TARGET_ORIGINS", "*")
+    assert _is_allowed_target_origin("http://any.example:8080") is True
+    assert _is_allowed_target_origin("file:///etc/passwd") is False
+
+    monkeypatch.delenv("RUNNER_API_KEY", raising=False)
+    monkeypatch.delenv("CONTROL_PLANE_API_KEY", raising=False)
+    assert _is_authorized_worker_request({}) is True
+
+    monkeypatch.setenv("RUNNER_API_KEY", "worker-secret")
+    assert _is_authorized_worker_request({}) is False
+    assert _is_authorized_worker_request({"X-API-Key": "wrong"}) is False
+    assert _is_authorized_worker_request({"X-API-Key": "worker-secret"}) is True
+    assert _is_authorized_worker_request({"Authorization": "Bearer worker-secret"}) is True

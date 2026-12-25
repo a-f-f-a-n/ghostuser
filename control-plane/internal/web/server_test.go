@@ -210,7 +210,7 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 		t.Fatalf("expected 200 + nosniff header, got code=%d headers=%v", artRec.Code, artRec.Header())
 	}
 
-	// 9. Optional APIKey protects /api/v1/* while preserving webhook HMAC ingress
+	// 9. Optional APIKey protects all non-public routes; /login session unlocks UI & HTMX partials
 	cfgAuth := cfg
 	cfgAuth.APIKey = "super-secret-api-key"
 	authSrv := NewServer(cfgAuth, store, orch, sched, metrics, broker)
@@ -223,6 +223,70 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 		t.Fatalf("expected 401 when APIKey is configured and missing, got %d", unauthRec.Code)
 	}
 
+	// Browser HTML GET / redirects to /login; non-HTML routes return 401
+	unauthHTML := httptest.NewRequest(http.MethodGet, "/", nil)
+	unauthHTML.Header.Set("Accept", "text/html")
+	unauthHTMLRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(unauthHTMLRec, unauthHTML)
+	if unauthHTMLRec.Code != http.StatusSeeOther || unauthHTMLRec.Header().Get("Location") != "/login" {
+		t.Fatalf("expected 303 redirect to /login for unauthenticated browser GET /, got code=%d loc=%q", unauthHTMLRec.Code, unauthHTMLRec.Header().Get("Location"))
+	}
+	for _, protectedPath := range []string{
+		"/partials/runs",
+		"/artifacts/run-test-1/visual-stability.har",
+		"/events",
+		"/metrics",
+		"/runs/run-test-1",
+		"/partials/runs/trigger",
+		"/partials/chaos/toggle",
+		"/partials/baselines/promote?run_id=run-test-1",
+	} {
+		method := http.MethodGet
+		if strings.HasPrefix(protectedPath, "/partials/runs/trigger") ||
+			strings.HasPrefix(protectedPath, "/partials/chaos/") ||
+			strings.HasPrefix(protectedPath, "/partials/baselines/") {
+			method = http.MethodPost
+		}
+		uReq := httptest.NewRequest(method, protectedPath, nil)
+		uRec := httptest.NewRecorder()
+		authHandler.ServeHTTP(uRec, uReq)
+		if uRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated %s %s when APIKey configured, got %d", method, protectedPath, uRec.Code)
+		}
+	}
+
+	// Login via POST /login issues HttpOnly SameSite=Strict session cookie that authenticates UI & HTMX routes
+	loginReq := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("api_key=super-secret-api-key"))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	authHandler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther || loginRec.Header().Get("Location") != "/" {
+		t.Fatalf("expected 303 redirect to / after login, got code=%d loc=%q", loginRec.Code, loginRec.Header().Get("Location"))
+	}
+	cookies := loginRec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != sessionCookieName || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly %s cookie from /login, got %+v", sessionCookieName, cookies)
+	}
+	sessCookie := cookies[0]
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/"},
+		{http.MethodGet, "/partials/runs"},
+		{http.MethodPost, "/partials/baselines/promote?run_id=run-test-1"},
+		{http.MethodGet, "/artifacts/run-test-1/visual-stability.har"},
+	} {
+		sReq := httptest.NewRequest(tc.method, tc.path, nil)
+		sReq.AddCookie(sessCookie)
+		sRec := httptest.NewRecorder()
+		authHandler.ServeHTTP(sRec, sReq)
+		if sRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 with session cookie on %s %s, got %d body=%s", tc.method, tc.path, sRec.Code, sRec.Body.String())
+		}
+	}
+
 	authedAPI := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
 	authedAPI.Header.Set("X-API-Key", "super-secret-api-key")
 	authedRec := httptest.NewRecorder()
@@ -231,32 +295,39 @@ func TestDashboardMetricsMarkdownAndWebhookVerification(t *testing.T) {
 		t.Fatalf("expected 200 with valid X-API-Key, got %d", authedRec.Code)
 	}
 
-	for _, partialPath := range []string{
-		"/partials/runs/trigger",
-		"/partials/chaos/toggle",
-		"/partials/baselines/promote?run_id=run-test-1",
+	// Verify security headers & traversal segment rejection (#6) & empty WebhookSecret 503 (#4)
+	if err := os.WriteFile(filepath.Join(tmpArt, "root-secret.txt"), []byte("topsecret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, badArtPath := range []string{
+		"/artifacts/%2e/root-secret.txt",
+		"/artifacts/run-test-1/%2e%2e%2froot-secret.txt",
 	} {
-		unauthPartial := httptest.NewRequest(http.MethodPost, partialPath, nil)
-		unauthPartialRec := httptest.NewRecorder()
-		authHandler.ServeHTTP(unauthPartialRec, unauthPartial)
-		if unauthPartialRec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 for unauthenticated POST %s when APIKey configured, got %d", partialPath, unauthPartialRec.Code)
+		bReq := httptest.NewRequest(http.MethodGet, badArtPath, nil)
+		bRec := httptest.NewRecorder()
+		handler.ServeHTTP(bRec, bReq)
+		if bRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on artifact traversal %s, got %d", badArtPath, bRec.Code)
 		}
 	}
-
-	authedPartial := httptest.NewRequest(http.MethodPost, "/partials/baselines/promote?run_id=run-test-1", nil)
-	authedPartial.Header.Set("X-API-Key", "super-secret-api-key")
-	authedPartialRec := httptest.NewRecorder()
-	authHandler.ServeHTTP(authedPartialRec, authedPartial)
-	if authedPartialRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for authenticated POST /partials/baselines/promote, got %d body=%s", authedPartialRec.Code, authedPartialRec.Body.String())
+	hdrReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	hdrRec := httptest.NewRecorder()
+	handler.ServeHTTP(hdrRec, hdrReq)
+	if hdrRec.Header().Get("X-Frame-Options") != "DENY" ||
+		hdrRec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		hdrRec.Header().Get("Referrer-Policy") != "no-referrer" ||
+		hdrRec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+		t.Fatalf("missing required security headers: %+v", hdrRec.Header())
 	}
 
-	getPartial := httptest.NewRequest(http.MethodGet, "/partials/runs", nil)
-	getPartialRec := httptest.NewRecorder()
-	authHandler.ServeHTTP(getPartialRec, getPartial)
-	if getPartialRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for read-only GET /partials/runs when APIKey configured, got %d", getPartialRec.Code)
+	cfgNoHook := cfg
+	cfgNoHook.WebhookSecret = ""
+	noHookHandler := NewServer(cfgNoHook, store, orch, sched, metrics, broker).Handler()
+	nhReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhook/test-receiver", bytes.NewReader(payload))
+	nhRec := httptest.NewRecorder()
+	noHookHandler.ServeHTTP(nhRec, nhReq)
+	if nhRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when WebhookSecret is unset, got %d body=%s", nhRec.Code, nhRec.Body.String())
 	}
 
 	// 10. SSE Broker.Close unblocks subscribers & Metrics.RecordRun handles outage/cross-mode reset

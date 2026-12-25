@@ -15,7 +15,11 @@ import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { partitionPersonasForExecution } from '../src/runner';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
 import { ALL_PERSONAS } from '../src/types';
-import { validateAndNormalizeHttpRunRequest } from '../src/index';
+import {
+  isAllowedTargetOrigin,
+  isAuthorizedWorkerRequest,
+  validateAndNormalizeHttpRunRequest,
+} from '../src/index';
 import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../src/vitals';
 
 describe('GhostUser Personas Engine Unit Tests', () => {
@@ -303,5 +307,56 @@ describe('GhostUser Personas Engine Unit Tests', () => {
         undefined,
       ),
     ).toThrow(/mode must be full, canary, or pr_gate/);
+  });
+
+  it('enforces worker API key auth, target origin SSRF allowlist, and strict Cookie redaction', () => {
+    expect(isAuthorizedWorkerRequest({}, {})).toBe(true);
+    expect(isAuthorizedWorkerRequest({}, { RUNNER_API_KEY: 'worker-secret' })).toBe(false);
+    expect(isAuthorizedWorkerRequest({ 'x-api-key': 'wrong' }, { RUNNER_API_KEY: 'worker-secret' })).toBe(false);
+    expect(isAuthorizedWorkerRequest({ 'x-api-key': 'worker-secret' }, { RUNNER_API_KEY: 'worker-secret' })).toBe(true);
+    expect(
+      isAuthorizedWorkerRequest(
+        { authorization: 'Bearer cp-secret' },
+        { CONTROL_PLANE_API_KEY: 'cp-secret' },
+      ),
+    ).toBe(true);
+
+    expect(isAllowedTargetOrigin('http://demo-target:3000/orders', { TARGET_URL: 'http://demo-target:3000' })).toBe(true);
+    expect(isAllowedTargetOrigin('http://169.254.169.254/latest/meta-data', { TARGET_URL: 'http://demo-target:3000' })).toBe(false);
+    expect(
+      isAllowedTargetOrigin('https://staging.example.com:443/app', {
+        ALLOWED_TARGET_ORIGINS: 'http://127.0.0.1:3000, https://staging.example.com',
+      }),
+    ).toBe(true);
+    expect(
+      isAllowedTargetOrigin('http://demo-target:3000', {
+        ALLOWED_TARGET_ORIGINS: 'http://127.0.0.1:3000',
+      }),
+    ).toBe(false);
+    expect(isAllowedTargetOrigin('http://any.example:8080', { ALLOWED_TARGET_ORIGINS: '*' })).toBe(true);
+    expect(isAllowedTargetOrigin('file:///etc/passwd', { ALLOWED_TARGET_ORIGINS: '*' })).toBe(false);
+
+    const mixedPlaceholder = buildCurlRepro({
+      method: 'GET',
+      url: 'http://localhost:3000/api/orders',
+      headers: { Cookie: 'ns_session=real_secret_value; foo=<bar>' },
+    });
+    expect(mixedPlaceholder).toContain('Cookie: <COOKIE>');
+    expect(mixedPlaceholder).not.toContain('real_secret_value');
+
+    const mixedExpired = buildCurlRepro({
+      method: 'GET',
+      url: 'http://localhost:3000/api/orders',
+      headers: { Cookie: 'ns_session=real_secret_value; x=expired_invalid_token' },
+    });
+    expect(mixedExpired).toContain('Cookie: <COOKIE>');
+    expect(mixedExpired).not.toContain('real_secret_value');
+
+    const safeExpired = buildCurlRepro({
+      method: 'GET',
+      url: 'http://localhost:3000/api/orders',
+      headers: { Cookie: 'ns_session=expired_invalid_token_000' },
+    });
+    expect(safeExpired).toContain('Cookie: ns_session=expired_invalid_token_000');
   });
 });

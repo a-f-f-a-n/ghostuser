@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -235,6 +236,76 @@ export function validateAndNormalizeHttpRunRequest(rawPayload: unknown, headerTr
   };
 }
 
+function sha256Equal(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+export function isAuthorizedWorkerRequest(
+  headers: http.IncomingHttpHeaders,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const expected = (env.RUNNER_API_KEY || env.CONTROL_PLANE_API_KEY || '').trim();
+  if (!expected) {
+    return true;
+  }
+  const rawApiKey = headers['x-api-key'];
+  let provided = typeof rawApiKey === 'string' ? rawApiKey.trim() : '';
+  if (!provided) {
+    const rawAuth = headers.authorization;
+    if (typeof rawAuth === 'string' && rawAuth.trim().toLowerCase().startsWith('bearer ')) {
+      provided = rawAuth.trim().slice(7).trim();
+    }
+  }
+  if (!provided) {
+    return false;
+  }
+  return sha256Equal(provided, expected);
+}
+
+export function isAllowedTargetOrigin(
+  targetUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  let targetOrigin: string;
+  try {
+    const u = new URL(targetUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return false;
+    }
+    targetOrigin = u.origin;
+  } catch {
+    return false;
+  }
+  const rawList = (env.ALLOWED_TARGET_ORIGINS || '').trim();
+  if (rawList) {
+    const entries = rawList
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (entries.includes('*')) {
+      return true;
+    }
+    for (const entry of entries) {
+      try {
+        if (new URL(entry).origin === targetOrigin) {
+          return true;
+        }
+      } catch {
+        // Ignore invalid entry in allowlist
+      }
+    }
+    return false;
+  }
+  const defaultTarget = (env.TARGET_URL || 'http://demo-target:3000').trim();
+  try {
+    return new URL(defaultTarget).origin === targetOrigin;
+  } catch {
+    return false;
+  }
+}
+
 function startHttpServer(port: number): void {
   let runQueue: Promise<void> = Promise.resolve();
   let queuedCount = 0;
@@ -259,6 +330,11 @@ function startHttpServer(port: number): void {
     }
 
     if (req.method === 'POST' && url === '/run') {
+      if (!isAuthorizedWorkerRequest(req.headers)) {
+        sendJson(res, 401, { error: 'unauthorized', message: 'Valid worker API key required' });
+        req.resume();
+        return;
+      }
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let aborted = false;
@@ -297,6 +373,14 @@ function startHttpServer(port: number): void {
           sendJson(res, 400, {
             error: 'bad_request',
             message: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+
+        if (!isAllowedTargetOrigin(runReq.target_url)) {
+          sendJson(res, 403, {
+            error: 'forbidden_target_url',
+            message: 'target_url origin is not allowed',
           });
           return;
         }

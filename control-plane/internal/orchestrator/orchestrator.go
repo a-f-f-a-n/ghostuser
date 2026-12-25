@@ -462,6 +462,9 @@ func (o *Orchestrator) postJSON(ctx context.Context, endpoint, traceparent strin
 	if traceparent != "" {
 		req.Header.Set("traceparent", traceparent)
 	}
+	if o.cfg.RunnerAPIKey != "" {
+		req.Header.Set("X-API-Key", o.cfg.RunnerAPIKey)
+	}
 	resp, err := o.runnerClient.Do(req)
 	if err != nil {
 		return err

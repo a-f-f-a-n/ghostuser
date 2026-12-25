@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -176,6 +177,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 }
 
 func (s *Scheduler) sendSignedWebhook(ctx context.Context, eventType string, st models.CanaryStatus) error {
+	if strings.TrimSpace(s.cfg.WebhookSecret) == "" {
+		return fmt.Errorf("WEBHOOK_SECRET is required to send signed webhook alerts")
+	}
 	payload := map[string]any{
 		"event":                eventType,
 		"timestamp":            time.Now().UTC().Format(time.RFC3339),
@@ -216,6 +220,9 @@ func SignPayload(body []byte, secret string) string {
 }
 
 func VerifySignature(body []byte, secret, headerVal string) bool {
+	if strings.TrimSpace(secret) == "" {
+		return false
+	}
 	expected := SignPayload(body, secret)
 	return hmac.Equal([]byte(expected), []byte(headerVal))
 }

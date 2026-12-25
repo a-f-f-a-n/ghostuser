@@ -22,6 +22,7 @@ type Config struct {
 	WebhookURL              string
 	WebhookSecret           string
 	APIKey                  string
+	RunnerAPIKey            string
 	ControlPlaneURL         string
 	ArtifactsRetentionRuns  int
 	AllowTargetResetData    bool
@@ -40,6 +41,7 @@ func Load() Config {
 	if err != nil || retention <= 0 {
 		retention = 50
 	}
+	apiKey := os.Getenv("CONTROL_PLANE_API_KEY")
 	return Config{
 		ListenAddr:             getEnv("LISTEN_ADDR", ":8080"),
 		DatabaseURL:            os.Getenv("DATABASE_URL"),
@@ -53,8 +55,9 @@ func Load() Config {
 		CanaryInterval:         interval,
 		CanaryFailureThreshold: threshold,
 		WebhookURL:             os.Getenv("WEBHOOK_URL"),
-		WebhookSecret:          getEnv("WEBHOOK_SECRET", "ghostuser-sre-webhook-secret-2026"),
-		APIKey:                 os.Getenv("CONTROL_PLANE_API_KEY"),
+		WebhookSecret:          os.Getenv("WEBHOOK_SECRET"),
+		APIKey:                 apiKey,
+		RunnerAPIKey:           getEnv("RUNNER_API_KEY", apiKey),
 		ControlPlaneURL:        getEnv("CONTROL_PLANE_URL", "http://control-plane:8080"),
 		ArtifactsRetentionRuns: retention,
 		AllowTargetResetData:   envBool("ALLOW_TARGET_RESET_DATA", false),

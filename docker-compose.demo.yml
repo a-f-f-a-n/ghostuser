@@ -5,3 +5,4 @@ services:
   control-plane:
     environment:
       ALLOW_TARGET_RESET_DATA: "true"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-ghostuser-demo-local-webhook-secret}"

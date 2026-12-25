@@ -93,8 +93,12 @@ export async function attachPacketLossRoute(
       const matchesReplay = Boolean(
         replayEntry && replayEntry.method === req.method() && sameUrlPath(replayEntry.url, url),
       );
+      const safeReplayDelay =
+        replayEntry && Number.isFinite(replayEntry.delay_ms)
+          ? Math.min(10_000, Math.max(0, replayEntry.delay_ms))
+          : 0;
       const decision = matchesReplay && replayEntry
-        ? { drop: replayEntry.drop, delayMs: replayEntry.delay_ms }
+        ? { drop: Boolean(replayEntry.drop), delayMs: safeReplayDelay }
         : rngDecision;
 
       config.recordedSchedule?.push({

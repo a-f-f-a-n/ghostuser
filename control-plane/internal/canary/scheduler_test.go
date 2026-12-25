@@ -169,3 +169,39 @@ func TestCanarySchedulerIgnoresCanceledContext(t *testing.T) {
 	}
 }
 
+func TestWebhookRejectsEmptySecret(t *testing.T) {
+	body := []byte(`{"event":"test"}`)
+	sigWithEmpty := SignPayload(body, "")
+	if VerifySignature(body, "", sigWithEmpty) {
+		t.Fatal("expected VerifySignature to return false when secret is empty")
+	}
+	if VerifySignature(body, "   ", sigWithEmpty) {
+		t.Fatal("expected VerifySignature to return false when secret is whitespace")
+	}
+
+	var called atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sched := NewSchedulerWithProbe(
+		config.Config{
+			CanaryEnabled:          true,
+			CanaryInterval:         time.Minute,
+			CanaryFailureThreshold: 1,
+			WebhookURL:             srv.URL,
+			WebhookSecret:          "",
+		},
+		nil,
+		telemetry.NewMetrics(),
+		sse.NewBroker(),
+	)
+	if err := sched.sendSignedWebhook(context.Background(), "canary_threshold_breached", sched.Status()); err == nil {
+		t.Fatal("expected sendSignedWebhook to fail when WebhookSecret is empty")
+	}
+	if called.Load() {
+		t.Fatal("expected webhook endpoint not to be called when WebhookSecret is empty")
+	}
+}

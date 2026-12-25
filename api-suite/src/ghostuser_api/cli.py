@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import signal
@@ -28,6 +30,49 @@ def _validate_target_url(raw: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid target_url scheme or host: {raw!r}")
     return clean
+
+
+def _origin(raw: str) -> str | None:
+    parsed = urlparse(raw.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+    return f"{parsed.scheme.lower()}://{netloc.lower()}"
+
+
+def _is_allowed_target_origin(target_url: str) -> bool:
+    target_origin = _origin(target_url)
+    if not target_origin:
+        return False
+    raw_list = os.environ.get("ALLOWED_TARGET_ORIGINS", "").strip()
+    if raw_list:
+        entries = [item.strip() for item in raw_list.split(",") if item.strip()]
+        if "*" in entries:
+            return True
+        return any(_origin(entry) == target_origin for entry in entries)
+    default_target = os.environ.get("TARGET_URL", "http://demo-target:3000").strip()
+    return _origin(default_target) == target_origin
+
+
+def _is_authorized_worker_request(headers: Any) -> bool:
+    expected = (os.environ.get("RUNNER_API_KEY") or os.environ.get("CONTROL_PLANE_API_KEY") or "").strip()
+    if not expected:
+        return True
+    provided = (headers.get("X-API-Key") or "").strip()
+    if not provided:
+        auth_hdr = (headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            provided = auth_hdr[7:].strip()
+    if not provided:
+        return False
+    exp_hash = hashlib.sha256(expected.encode("utf-8")).digest()
+    got_hash = hashlib.sha256(provided.encode("utf-8")).digest()
+    return hmac.compare_digest(got_hash, exp_hash)
 
 
 def _resolve_seed(raw_seed: Any) -> int | None:
@@ -185,6 +230,9 @@ def _serve(port: int) -> None:
             if self.path != "/run":
                 self._send_json(404, {"error": "not_found"})
                 return
+            if not _is_authorized_worker_request(self.headers):
+                self._send_json(401, {"error": "unauthorized", "message": "Valid worker API key required"})
+                return
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
                 self._send_json(400, {"error": "bad_request", "message": "Chunked encoding is not supported"})
                 return
@@ -217,6 +265,9 @@ def _serve(port: int) -> None:
                 seed = _resolve_seed(body.get("seed"))
             except Exception as exc:
                 self._send_json(400, {"error": "bad_request", "message": str(exc)})
+                return
+            if not _is_allowed_target_origin(target_url):
+                self._send_json(403, {"error": "forbidden_target_url", "message": "target_url origin is not allowed"})
                 return
             try:
                 with run_lock:

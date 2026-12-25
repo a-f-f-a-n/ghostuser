@@ -82,9 +82,6 @@ func (o Options) withDefaults() Options {
 	if o.WebhookURL == "" {
 		o.WebhookURL = o.ControlPlaneURL + "/api/v1/webhook/test-receiver"
 	}
-	if o.WebhookSecret == "" {
-		o.WebhookSecret = "ghostuser-sre-webhook-secret-2026"
-	}
 	if o.BindAddr == "" {
 		o.BindAddr = "127.0.0.1"
 	}
@@ -104,6 +101,31 @@ func (o Options) withDefaults() Options {
 		o.HealthTimeout = 30 * time.Second
 	}
 	return o
+}
+
+func sameOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
+func newDefaultHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if len(via) > 0 && !sameOrigin(req.URL.String(), via[0].URL.String()) {
+				req.Header.Del("X-API-Key")
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 }
 
 type Result struct {
@@ -132,14 +154,12 @@ type Remediator struct {
 func NewRemediator(opts Options) *Remediator {
 	opts = opts.withDefaults()
 	r := &Remediator{
-		Opts: opts,
-		HTTPClient: &http.Client{
-			Timeout: 240 * time.Second,
-		},
-		ExecCmd: defaultExecCmd,
-		Sleep:   defaultSleep,
-		Out:     os.Stdout,
-		ErrOut:  os.Stderr,
+		Opts:       opts,
+		HTTPClient: newDefaultHTTPClient(240 * time.Second),
+		ExecCmd:    defaultExecCmd,
+		Sleep:      defaultSleep,
+		Out:        os.Stdout,
+		ErrOut:     os.Stderr,
 	}
 	r.CaptureDiagnostics = r.defaultCaptureDiagnostics
 	return r
@@ -148,7 +168,7 @@ func NewRemediator(opts Options) *Remediator {
 func (r *Remediator) normalize() Options {
 	opts := r.Opts.withDefaults()
 	if r.HTTPClient == nil {
-		r.HTTPClient = &http.Client{Timeout: 240 * time.Second}
+		r.HTTPClient = newDefaultHTTPClient(240 * time.Second)
 	}
 	if r.ExecCmd == nil {
 		r.ExecCmd = defaultExecCmd
@@ -222,6 +242,7 @@ func (r *Remediator) defaultCaptureDiagnostics(ctx context.Context, opts Options
 }
 
 func (r *Remediator) doJSON(ctx context.Context, method, rawURL string, payload any, out any) (int, []byte, error) {
+	opts := r.normalize()
 	var bodyReader io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -237,8 +258,8 @@ func (r *Remediator) doJSON(ctx context.Context, method, rawURL string, payload 
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if r.Opts.APIKey != "" {
-		req.Header.Set("X-API-Key", r.Opts.APIKey)
+	if opts.APIKey != "" && sameOrigin(rawURL, opts.ControlPlaneURL) {
+		req.Header.Set("X-API-Key", opts.APIKey)
 	}
 	resp, err := r.HTTPClient.Do(req)
 	if err != nil {
@@ -375,7 +396,15 @@ func (r *Remediator) sendSignedAlert(ctx context.Context, opts Options, event, s
 	if err != nil {
 		return err
 	}
-	sig := canary.SignPayload(raw, opts.WebhookSecret)
+	var sig string
+	if strings.TrimSpace(opts.WebhookSecret) == "" {
+		if !opts.DryRun {
+			return fmt.Errorf("WEBHOOK_SECRET is required to send signed webhook alerts")
+		}
+		sig = "sha256=<unset-webhook-secret-dry-run>"
+	} else {
+		sig = canary.SignPayload(raw, opts.WebhookSecret)
+	}
 	if opts.DryRun {
 		dryOut, _ := json.Marshal(map[string]any{
 			"dry_run":   true,

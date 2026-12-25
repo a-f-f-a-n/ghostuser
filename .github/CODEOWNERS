@@ -3,3 +3,5 @@
 /.github/workflows/ @a-f-f-a-n
 /control-plane/internal/triage/ @a-f-f-a-n
 /control-plane/cmd/ghostuser/ @a-f-f-a-n
+/personas/ @a-f-f-a-n
+/api-suite/ @a-f-f-a-n

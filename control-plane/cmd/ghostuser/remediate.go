@@ -57,7 +57,7 @@ func runRemediate(args []string) error {
 	controlPlaneURL := fs.String("control-plane", remEnvOr("CONTROL_PLANE_URL", "http://127.0.0.1:8080"), "Control plane base URL")
 	failureThreshold := fs.Int("failure-threshold", remEnvInt("FAILURE_THRESHOLD", 3), "Consecutive canary failures required before remediating")
 	webhookURL := fs.String("webhook-url", remEnvOr("WEBHOOK_URL", ""), "Signed webhook receiver URL (defaults to <control-plane>/api/v1/webhook/test-receiver)")
-	webhookSecret := fs.String("webhook-secret", remEnvOr("WEBHOOK_SECRET", "ghostuser-sre-webhook-secret-2026"), "HMAC-SHA256 webhook signing secret")
+	webhookSecret := fs.String("webhook-secret", remEnvOr("WEBHOOK_SECRET", ""), "HMAC-SHA256 webhook signing secret")
 	apiKey := fs.String("api-key", remEnvOr("CONTROL_PLANE_API_KEY", ""), "Control plane API key")
 	rollbackImage := fs.String("rollback-image", remEnvOr("ROLLBACK_IMAGE", ""), "Optional container image tag to roll back to instead of restarting")
 	diagnosticsScript := fs.String("diagnostics-script", "./runbooks/capture_diagnostics.sh", "Path to diagnostics bundle capture script")

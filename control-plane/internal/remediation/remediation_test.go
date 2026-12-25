@@ -646,3 +646,48 @@ func TestCircuitBreakerTransitionMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestRemediatorDoesNotLeakAPIKeyToTargetOrRedirect(t *testing.T) {
+	var targetAPIKey atomic.Value
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAPIKey.Store(r.Header.Get("X-API-Key"))
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer targetSrv.Close()
+
+	var redirectAPIKey atomic.Value
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectAPIKey.Store(r.Header.Get("X-API-Key"))
+		_, _ = w.Write([]byte(`{"status":"redirected"}`))
+	}))
+	defer otherSrv.Close()
+
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, otherSrv.URL+"/sink", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer cpSrv.Close()
+
+	rem := NewRemediator(Options{
+		ControlPlaneURL: cpSrv.URL,
+		TargetURL:       targetSrv.URL,
+		APIKey:          "super-secret-cp-key",
+		HealthTimeout:   time.Second,
+	})
+	rem.waitTargetHealthy(context.Background(), rem.Opts)
+	if got, _ := targetAPIKey.Load().(string); got != "" {
+		t.Fatalf("expected no X-API-Key leaked to target /api/health, got %q", got)
+	}
+
+	status, _, err := rem.doJSON(context.Background(), http.MethodGet, cpSrv.URL+"/redirect", nil, nil)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("redirect request failed: status=%d err=%v", status, err)
+	}
+	if got, _ := redirectAPIKey.Load().(string); got != "" {
+		t.Fatalf("expected X-API-Key stripped on cross-origin redirect, got %q", got)
+	}
+}
+

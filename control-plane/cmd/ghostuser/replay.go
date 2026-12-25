@@ -152,6 +152,11 @@ func runReplay(args []string) error {
 	artifactsDir := fs.String("artifacts-dir", os.Getenv("ARTIFACTS_DIR"), "Artifacts root directory")
 	targetOverride := fs.String("target", "", "Optional target URL override")
 	personasURL := fs.String("personas-url", os.Getenv("PERSONAS_URL"), "Personas runner base URL")
+	defaultRunnerKey := strings.TrimSpace(os.Getenv("RUNNER_API_KEY"))
+	if defaultRunnerKey == "" {
+		defaultRunnerKey = strings.TrimSpace(os.Getenv("CONTROL_PLANE_API_KEY"))
+	}
+	runnerAPIKey := fs.String("runner-api-key", defaultRunnerKey, "Optional API key for authenticating to personas-runner")
 	restoreChaos := fs.Bool("restore-chaos", true, "Reset target test data and restore captured chaos flags before replay")
 	verify := fs.Bool("verify", false, "Verify replay fidelity against manifest expectations and exit non-zero below --min-success-rate")
 	iterations := fs.Int("iterations", 1, "Number of replay iterations to execute")
@@ -286,7 +291,15 @@ func runReplay(args []string) error {
 			return err
 		}
 
-		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payloadBytes))
+		runnerReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+		if err != nil {
+			return fmt.Errorf("build personas runner request: %w", err)
+		}
+		runnerReq.Header.Set("Content-Type", "application/json")
+		if strings.TrimSpace(*runnerAPIKey) != "" {
+			runnerReq.Header.Set("X-API-Key", strings.TrimSpace(*runnerAPIKey))
+		}
+		resp, err := client.Do(runnerReq)
 		if err != nil {
 			return fmt.Errorf("call personas runner %s: %w", endpoint, err)
 		}

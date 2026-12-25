@@ -146,6 +146,13 @@ func parseConsoleEntries(artifactsDir, relPath string) []templates.ConsoleEntryV
 	return out
 }
 
+func isSafeArtifactSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	return !strings.ContainsAny(seg, `/\`+"\x00")
+}
+
 func safeJoinArtifact(root, rel string) (string, error) {
 	if root == "" || rel == "" {
 		return "", errInvalidArtifactPath

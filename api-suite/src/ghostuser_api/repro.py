@@ -6,6 +6,17 @@ import shlex
 from typing import Any
 
 
+def _is_safe_cookie_header(value: str) -> bool:
+    segments = [seg.strip() for seg in value.split(";") if seg.strip()]
+    if not segments:
+        return False
+    return all(
+        re.fullmatch(r"<[^>]+>", seg)
+        or re.fullmatch(r"[^=;\s]+=(<[^>]+>|expired_invalid_token[a-zA-Z0-9_-]*)", seg, re.IGNORECASE)
+        for seg in segments
+    )
+
+
 def _redact_header_value(key: str, value: str) -> str:
     lower = key.lower()
     clean_val = value.replace("\r", "").replace("\n", "")
@@ -14,7 +25,7 @@ def _redact_header_value(key: str, value: str) -> str:
             return clean_val.strip()
         return "Bearer <TOKEN>"
     if lower == "cookie":
-        if re.search(r"<[^>]+>", clean_val) or "expired_invalid_token" in clean_val.lower():
+        if _is_safe_cookie_header(clean_val):
             return clean_val
         return "<COOKIE>"
     if lower in ("set-cookie", "x-api-key", "x-auth-token", "x-csrf-token", "proxy-authorization"):

@@ -6,6 +6,21 @@ function jsSingleQuote(val: string): string {
   return `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n')}'`;
 }
 
+function isSafeCookieHeader(value: string): boolean {
+  const segments = value
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) {
+    return false;
+  }
+  return segments.every(
+    (seg) =>
+      /^<[^>]+>$/.test(seg) ||
+      /^[^=;\s]+=(<[^>]+>|expired_invalid_token[a-zA-Z0-9_-]*)$/i.test(seg),
+  );
+}
+
 function redactHeaderValue(key: string, value: string): string {
   const lower = key.toLowerCase();
   if (lower === 'authorization' && !/^Bearer\s+<[^>]+>$/i.test(value.trim())) {
@@ -20,7 +35,7 @@ function redactHeaderValue(key: string, value: string): string {
   ) {
     return '<REDACTED>';
   }
-  if (lower === 'cookie' && !/<[^>]+>/.test(value) && !/expired_invalid_token/i.test(value)) {
+  if (lower === 'cookie' && !isSafeCookieHeader(value)) {
     return '<COOKIE>';
   }
   return value;

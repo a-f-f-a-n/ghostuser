@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log"
@@ -79,6 +80,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /artifacts/{runID}/{file}", s.handleServeArtifact)
 
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login", s.handleLoginSubmit)
+	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(s.metrics.Registry, promhttp.HandlerOpts{}))
 	mux.Handle("GET /events", s.broker)
 
@@ -123,8 +127,100 @@ func (s *Server) Handler() http.Handler {
 	return s.securityMiddleware(mux)
 }
 
+const sessionCookieName = "ghostuser_session"
+
+func (s *Server) sessionToken() string {
+	return canary.SignPayload([]byte("ghostuser-ui-session-v1"), s.cfg.APIKey)
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	if s.cfg.APIKey == "" {
+		return true
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
+	if provided == "" {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+			provided = strings.TrimSpace(authHdr[7:])
+		}
+	}
+	if provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.APIKey)) == 1 {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		expected := s.sessionToken()
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func renderLoginHTML(w http.ResponseWriter, status int, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<p style="color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:8px 12px;border-radius:6px;font-size:13px;">` + html.EscapeString(errMsg) + `</p>`
+	}
+	_, _ = io.WriteString(w, `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign In — GhostUser</title></head><body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0"><form method="post" action="/login" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:28px;width:100%;max-width:340px;box-shadow:0 1px 3px rgba(0,0,0,0.06)"><h1 style="margin:0 0 6px;font-size:18px">GhostUser Control Plane</h1><p style="margin:0 0 16px;font-size:13px;color:#64748b">Enter the configured Control Plane API key.</p>`+errBlock+`<label for="api_key" style="display:block;font-size:12px;font-weight:600;margin-bottom:6px">API Key</label><input id="api_key" name="api_key" type="password" required autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;margin-bottom:14px"><button type="submit" style="width:100%;padding:9px;background:#0f766e;color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer">Sign in</button></form></body></html>`)
+}
+
+func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.APIKey == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	renderLoginHTML(w, http.StatusOK, "")
+}
+
+func (s *Server) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.APIKey == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := r.ParseForm(); err != nil {
+		renderLoginHTML(w, http.StatusBadRequest, "Invalid login form submission.")
+		return
+	}
+	provided := strings.TrimSpace(r.FormValue("api_key"))
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.APIKey)) != 1 {
+		renderLoginHTML(w, http.StatusUnauthorized, "Invalid API key.")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.sessionToken(),
+		Path:     "/",
+		MaxAge:   86400,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil,
+	})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+
 		isWebhookIngest := r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhook/test-receiver"
 		isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut ||
 			r.Method == http.MethodPatch || r.Method == http.MethodDelete
@@ -143,20 +239,21 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		isAPIProtected := strings.HasPrefix(r.URL.Path, "/api/v1/") && !isWebhookIngest
-		isPartialMutating := isMutating && strings.HasPrefix(r.URL.Path, "/partials/")
-		if s.cfg.APIKey != "" && (isAPIProtected || isPartialMutating) {
-			provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
-			if provided == "" {
-				authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
-				if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
-					provided = strings.TrimSpace(authHdr[7:])
-				}
-			}
-			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.cfg.APIKey)) != 1 {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		isPublic := isWebhookIngest ||
+			(r.Method == http.MethodGet && (r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/login")) ||
+			(r.Method == http.MethodPost && r.URL.Path == "/login")
+
+		if s.cfg.APIKey != "" && !isPublic && !s.isAuthenticated(r) {
+			isBrowserPage := r.Method == http.MethodGet &&
+				(r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/runs/")) &&
+				r.Header.Get("HX-Request") == "" &&
+				strings.Contains(r.Header.Get("Accept"), "text/html")
+			if isBrowserPage {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
 				return
 			}
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
 		}
 
 		next.ServeHTTP(w, r)
@@ -437,8 +534,20 @@ func (s *Server) handleRemediationsPartial(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
 	file := r.PathValue("file")
-	rel := filepath.Join(runID, file)
-	fullPath, err := safeJoinArtifact(s.cfg.ArtifactsDir, rel)
+	if !isSafeArtifactSegment(runID) || !isSafeArtifactSegment(file) {
+		http.Error(w, "invalid artifact path", http.StatusBadRequest)
+		return
+	}
+	runDir, err := safeJoinArtifact(s.cfg.ArtifactsDir, runID)
+	if err != nil {
+		if errors.Is(err, errInvalidArtifactPath) {
+			http.Error(w, "invalid artifact path", http.StatusBadRequest)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	fullPath, err := safeJoinArtifact(runDir, file)
 	if err != nil {
 		if errors.Is(err, errInvalidArtifactPath) {
 			http.Error(w, "invalid artifact path", http.StatusBadRequest)
@@ -702,6 +811,10 @@ func (s *Server) handleCreateRemediationAPI(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleWebhookReceiver(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(s.cfg.WebhookSecret) == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "webhook receiver disabled: WEBHOOK_SECRET not configured"})
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
