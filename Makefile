@@ -1,10 +1,13 @@
-.PHONY: up up-demo down logs ps test test-ts test-py test-runbooks test-benchmarks test-go benchmark remediate
+.PHONY: up up-demo up-canary down logs ps test test-ts test-py test-runbooks test-benchmarks test-go benchmark remediate
 
 up:
 	docker compose up --build -d
 
 up-demo:
 	docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build -d
+
+up-canary:
+	docker compose -f docker-compose.yml -f docker-compose.demo.yml --profile canary up --build -d
 
 down:
 	docker compose down -v

@@ -45,8 +45,8 @@ async function runCli(args: string[]): Promise<void> {
   const rawPersonas = parseArg(args, '--personas') || 'all';
   const traceparent = parseArg(args, '--traceparent');
   const modeArg = parseArg(args, '--mode');
-  if (modeArg && modeArg !== 'full' && modeArg !== 'canary') {
-    throw new Error(`Invalid --mode ${modeArg} (expected full or canary)`);
+  if (modeArg && modeArg !== 'full' && modeArg !== 'canary' && modeArg !== 'pr_gate') {
+    throw new Error(`Invalid --mode ${modeArg} (expected full, canary, or pr_gate)`);
   }
   const mode = (modeArg === 'canary' ? 'canary' : 'full') as 'full' | 'canary';
   const seedArg = parseArg(args, '--seed');
@@ -149,7 +149,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
-function validateAndNormalizeHttpRunRequest(rawPayload: unknown, headerTraceparent: unknown): RunRequest {
+export function validateAndNormalizeHttpRunRequest(rawPayload: unknown, headerTraceparent: unknown): RunRequest {
   if (typeof rawPayload !== 'object' || rawPayload === null || Array.isArray(rawPayload)) {
     throw new Error('Request body must be a JSON object');
   }
@@ -190,10 +190,10 @@ function validateAndNormalizeHttpRunRequest(rawPayload: unknown, headerTracepare
   const manifestMode = rawManifest?.environment?.mode;
   let mode: 'full' | 'canary' = manifestMode === 'canary' ? 'canary' : 'full';
   if (payload.mode !== undefined) {
-    if (payload.mode !== 'full' && payload.mode !== 'canary') {
-      throw new Error('mode must be full or canary');
+    if (payload.mode !== 'full' && payload.mode !== 'canary' && payload.mode !== 'pr_gate') {
+      throw new Error('mode must be full, canary, or pr_gate');
     }
-    mode = payload.mode;
+    mode = payload.mode === 'canary' ? 'canary' : 'full';
   }
 
   let seed: number | undefined;
@@ -365,7 +365,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (typeof require !== 'undefined' && require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

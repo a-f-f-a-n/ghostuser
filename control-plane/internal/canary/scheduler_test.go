@@ -134,3 +134,38 @@ func TestCanarySchedulerTripsOnGateRegressionAndRetriesFailedWebhook(t *testing.
 		t.Fatalf("expected webhook alert retry to succeed, delivered=%d", delivered.Load())
 	}
 }
+
+func TestCanarySchedulerIgnoresCanceledContext(t *testing.T) {
+	var webhookCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	probe := func(ctx context.Context) (models.RunRecord, error) {
+		return models.RunRecord{}, ctx.Err()
+	}
+	cfg := config.Config{
+		CanaryEnabled:          true,
+		CanaryInterval:         time.Minute,
+		CanaryFailureThreshold: 1,
+		WebhookURL:             srv.URL,
+		WebhookSecret:          "secret-xyz",
+	}
+	sched := NewSchedulerWithProbe(cfg, probe, telemetry.NewMetrics(), sse.NewBroker())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sched.RunOnce(ctx); err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	st := sched.Status()
+	if st.TotalProbes != 0 || st.ConsecutiveFailures != 0 || !st.Healthy {
+		t.Fatalf("expected canceled probe ignored, got %+v", st)
+	}
+	if webhookCalls.Load() != 0 {
+		t.Fatalf("expected zero webhooks on canceled probe, got %d", webhookCalls.Load())
+	}
+}
+

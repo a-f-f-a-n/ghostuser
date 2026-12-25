@@ -12,4 +12,4 @@ The `ghostuser canary` subcommand runs a continuous, lightweight synthetic SRE p
 ```bash
 ghostuser canary
 ```
-Or via Docker Compose (`canary` service in `docker-compose.yml`). When `CONTROL_PLANE_API_KEY` is configured on the Control Plane, set the same `CONTROL_PLANE_API_KEY` env var on the canary daemon so probe triggers include the `X-API-Key` header.
+Or via Docker Compose (`canary` service under the `canary` profile in `docker-compose.yml`; run `make up-canary` or pass `--profile canary`). Do not enable `CANARY_ENABLED=true` on the Control Plane at the same time as the `canary` sidecar; the daemon checks `/api/v1/canary/status` on startup and exits cleanly if the embedded scheduler is already enabled. When `CONTROL_PLANE_API_KEY` is configured on the Control Plane, set the same `CONTROL_PLANE_API_KEY` env var on the canary daemon so probe triggers include the `X-API-Key` header.

@@ -408,6 +408,13 @@ func (o *Orchestrator) UpsertBaselineFromRun(ctx context.Context, runID, branch 
 	return baselines, nil
 }
 
+func PersonasRunnerMode(mode models.RunMode) string {
+	if mode == models.ModeCanary {
+		return string(models.ModeCanary)
+	}
+	return string(models.ModeFull)
+}
+
 func (o *Orchestrator) callPersonasRunner(
 	ctx context.Context,
 	runID, traceparent string,
@@ -417,7 +424,7 @@ func (o *Orchestrator) callPersonasRunner(
 		"run_id":        runID,
 		"target_url":    o.cfg.TargetURL,
 		"traceparent":   traceparent,
-		"mode":          string(opts.Mode),
+		"mode":          PersonasRunnerMode(opts.Mode),
 		"artifacts_dir": o.cfg.ArtifactsDir,
 	}
 	if len(opts.Personas) > 0 {

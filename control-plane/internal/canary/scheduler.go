@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -84,6 +85,9 @@ func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
 	defer s.probeMu.Unlock()
 
 	run, err := s.probeFn(ctx)
+	if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+		return run, err
+	}
 	now := time.Now().UTC()
 
 	s.mu.Lock()
@@ -150,9 +154,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) (models.RunRecord, error) {
 }
 
 func (s *Scheduler) Start(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.CanaryInterval)
-	defer ticker.Stop()
-
 	// Brief startup grace period so sibling containers finish booting
 	select {
 	case <-ctx.Done():
@@ -160,6 +161,9 @@ func (s *Scheduler) Start(ctx context.Context) {
 	case <-time.After(4 * time.Second):
 	}
 	_, _ = s.RunOnce(ctx)
+
+	ticker := time.NewTicker(s.cfg.CanaryInterval)
+	defer ticker.Stop()
 
 	for {
 		select {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"os/signal"
@@ -40,6 +41,22 @@ func runCanaryDaemon() {
 		time.Sleep(1 * time.Second)
 	}
 
+	// Avoid duplicate scheduling when the Control Plane embedded scheduler is already enabled.
+	if req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cpURL+"/api/v1/canary/status", nil); reqErr == nil {
+		if cfg.APIKey != "" {
+			req.Header.Set("X-API-Key", cfg.APIKey)
+		}
+		if resp, err := client.Do(req); err == nil {
+			var st models.CanaryStatus
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && decErr == nil && st.Enabled {
+				log.Printf("embedded canary scheduler is already enabled on control-plane; exiting standalone canary daemon cleanly")
+				return
+			}
+		}
+	}
+
 	triggerProbe := func() {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cpURL+"/api/v1/canary/probe", strings.NewReader("{}"))
 		if err != nil {
@@ -55,15 +72,24 @@ func runCanaryDaemon() {
 			return
 		}
 		defer resp.Body.Close()
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if readErr != nil {
+			log.Printf("canary probe HTTP %d (read body failed: %v)", resp.StatusCode, readErr)
+			return
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			log.Printf("canary probe failed with HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			return
+		}
 		var out struct {
 			Run    models.RunRecord    `json:"run"`
 			Canary models.CanaryStatus `json:"canary"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&out); err == nil {
+		if err := json.Unmarshal(raw, &out); err == nil {
 			log.Printf("canary probe run=%s status=%s gate_passed=%v consecutive_failures=%d trace_id=%s",
 				out.Run.ID, out.Run.Status, out.Run.GatePassed, out.Canary.ConsecutiveFailures, out.Run.TraceID)
 		} else {
-			log.Printf("canary probe HTTP %d", resp.StatusCode)
+			log.Printf("canary probe HTTP %d (invalid JSON response: %v)", resp.StatusCode, err)
 		}
 	}
 

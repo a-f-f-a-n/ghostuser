@@ -135,6 +135,7 @@ services:
       - ghostuser
 
   canary:
+    profiles: ["canary"]
     build:
       context: ./control-plane
     command: ["/usr/local/bin/ghostuser", "canary"]

@@ -15,6 +15,7 @@ import { buildCurlRepro, buildPlaywrightRepro } from '../src/repro';
 import { partitionPersonasForExecution } from '../src/runner';
 import { parseOrCreateTraceContext, parseTraceparentExact } from '../src/tracing';
 import { ALL_PERSONAS } from '../src/types';
+import { validateAndNormalizeHttpRunRequest } from '../src/index';
 import { collectWebVitals, WEB_VITALS_INIT_SCRIPT } from '../src/vitals';
 
 describe('GhostUser Personas Engine Unit Tests', () => {
@@ -281,5 +282,26 @@ describe('GhostUser Personas Engine Unit Tests', () => {
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+
+  it('normalizes pr_gate mode to full and rejects unknown modes', () => {
+    const req = validateAndNormalizeHttpRunRequest(
+      { run_id: 'r-pr', target_url: 'http://demo-target:3000', mode: 'pr_gate' },
+      undefined,
+    );
+    expect(req.mode).toBe('full');
+
+    const canaryReq = validateAndNormalizeHttpRunRequest(
+      { run_id: 'r-can', target_url: 'http://demo-target:3000', mode: 'canary' },
+      undefined,
+    );
+    expect(canaryReq.mode).toBe('canary');
+
+    expect(() =>
+      validateAndNormalizeHttpRunRequest(
+        { run_id: 'r-bad', target_url: 'http://demo-target:3000', mode: 'bogus' },
+        undefined,
+      ),
+    ).toThrow(/mode must be full, canary, or pr_gate/);
   });
 });
